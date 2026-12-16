@@ -723,6 +723,7 @@ ALL_64_TARGET_OBS = \
 	aarch64-fbsd-tdep.o \
 	aarch64-linux-tdep.o \
 	aarch64-newlib-tdep.o \
+	aarch64-nto-tdep.o \
 	aarch64-ravenscar-thread.o \
 	aarch64-tdep.o \
 	aarch64-windows-tdep.o \
@@ -856,6 +857,7 @@ ALL_TARGET_OBS = \
 	msp430-tdep.o \
 	netbsd-tdep.o \
 	nds32-tdep.o \
+	nto-tdep.o \
 	obsd-tdep.o \
 	or1k-linux-tdep.o \
 	or1k-tdep.o \
@@ -1372,6 +1374,7 @@ HFILES_NO_SRCDIR = \
 	config/djgpp/nl_types.h \
 	config/i386/nm-x86-gnu.h \
 	config/nm-linux.h \
+	config/nm-nto.h \
 	config/sparc/nm-sol2.h \
 	cp-abi.h \
 	cp-support.h \
@@ -1578,6 +1581,7 @@ HFILES_NO_SRCDIR = \
 	nat/x86-linux-tdesc.h \
 	nat/x86-xstate.h \
 	nds32-tdep.h \
+	nto-tdep.h \
 	netbsd-nat.h \
 	netbsd-tdep.h \
 	objc-lang.h \
@@ -1781,6 +1785,7 @@ ALLDEPFILES = \
 	aarch64-linux-nat.c \
 	aarch64-linux-tdep.c \
 	aarch64-newlib-tdep.c \
+	aarch64-nto-tdep.c \
 	aarch64-ravenscar-thread.c \
 	aarch64-tdep.c \
 	aarch64-windows-nat.c \
@@ -1909,6 +1914,8 @@ ALLDEPFILES = \
 	netbsd-nat.c \
 	netbsd-tdep.c \
 	nds32-tdep.c \
+	nto-procfs.c \
+	nto-tdep.c \
 	obsd-nat.c \
 	obsd-tdep.c \
 	or1k-linux-nat.c \

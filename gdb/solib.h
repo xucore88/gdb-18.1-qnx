@@ -299,6 +299,11 @@ protected:
 /* A unique pointer to an solib_ops.  */
 using solib_ops_up = std::unique_ptr<solib_ops>;
 
+/* The search path for loading non-absolute shared library symbol files.
+   This is exposed so target-specific code can supply a sensible default
+   for a native target without going through the CLI.  */
+extern std::string solib_search_path;
+
 /* Find main executable binary file.  */
 extern gdb::unique_xmalloc_ptr<char> exec_file_find (const char *in_pathname);
 

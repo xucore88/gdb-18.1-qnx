@@ -62,6 +62,15 @@ extern int errno;
 #include <spawn.h>
 #endif
 
+/* QNX Neutrino spells this P_NOWAITO (without the leading underscore).  */
+#ifndef _P_NOWAITO
+# ifdef P_NOWAITO
+#  define _P_NOWAITO P_NOWAITO
+# else
+#  define _P_NOWAITO 3
+# endif
+#endif
+
 #ifdef vfork /* Autoconf may define this to fork for us. */
 # define VFORK_STRING "fork"
 #else
@@ -369,7 +378,7 @@ pex_unix_close (struct pex_obj *obj ATTRIBUTE_UNUSED, int fd)
 
 /* Execute a child.  */
 
-#if defined(HAVE_SPAWNVE) && defined(HAVE_SPAWNVPE)
+#if defined(HAVE_SPAWNVE) && defined(HAVE_SPAWNVPE) && !defined(__QNXNTO__)
 /* Implementation of pex->exec_child using the Cygwin spawn operation.  */
 
 /* Subroutine of pex_unix_exec_child.  Move OLD_FD to a new file descriptor

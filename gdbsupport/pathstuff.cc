@@ -26,6 +26,14 @@
 #include <windows.h>
 #endif
 
+#if defined (__QNX__)
+/* Gnulib's headers redirect realpath to rpl_realpath, which is broken on
+   QNX for paths under /proc.  Undo that redirection so we can call the
+   system realpath below.  */
+# undef realpath
+extern "C" char *realpath (const char *, char *);
+#endif
+
 /* See gdbsupport/pathstuff.h.  */
 
 char *current_directory;
@@ -70,7 +78,24 @@ gdb_realpath (const char *filename)
    perform the canonicalization.  And then, we normalize backslashes
    to forward slashes.  */
 
-#if defined (_WIN32)
+#if defined (__QNX__)
+  {
+    /* QNX's readlink() returns a positive length for some non-symlink
+       filesystem entries (notably "/proc").  The gnulib realpath
+       replacement treats that as a symlink and collapses paths such as
+       /proc/boot/ldqnx-64.so.2 down to "/", and the bogus readlink call
+       also confuses the process's procfs state.  Use the system
+       realpath() (whose QNX implementation handles this correctly)
+       instead.  The gnulib headers redirect realpath to rpl_realpath,
+       so undo that redirection for this call.  */
+    char *rp = realpath (filename, NULL);
+
+    if (rp != NULL)
+      return gdb::unique_xmalloc_ptr<char> (rp);
+
+    return make_unique_xstrdup (filename);
+  }
+#elif defined (_WIN32)
   {
     char buf[MAX_PATH];
     DWORD len = GetFullPathName (filename, MAX_PATH, buf, NULL);

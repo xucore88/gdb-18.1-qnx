@@ -23,6 +23,13 @@
 #include "cli/cli-cmds.h"
 #include "inferior.h"
 
+#if defined (__QNX__)
+/* Gnulib's getcwd replacement doesn't work in some QNX directories
+   (for example /root).  Use the native implementation.  */
+# undef getcwd
+extern "C" char *getcwd (char *, size_t);
+#endif
+
 /* Same as HAVE_DOS_BASED_FILE_SYSTEM, but usable as an rvalue.  */
 #ifdef HAVE_DOS_BASED_FILE_SYSTEM
 # define DOS_BASED_FILE_SYSTEM 1
