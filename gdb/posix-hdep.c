@@ -23,6 +23,8 @@
 #include "ui-style.h"
 #include "gdb_curses.h"
 #include <signal.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* Wrapper for select.  Nothing special needed on POSIX platforms.  */
 
@@ -50,7 +52,31 @@ gdb_get_ncolors ()
      implementations) declare the tgetnum argument to be
      'char *', so we need the const_cast, since C++ will not
      implicitly convert.  */
-  return tgetnum (const_cast<char*> ("Co"));
+  int colors = tgetnum (const_cast<char*> ("Co"));
+#ifdef __QNXNTO__
+  /* The QNX image may not include a terminfo database, in which case
+     tgetnum() fails even for well-known terminal types.  Fall back to
+     the standard color capabilities implied by TERM.  */
+  if (colors <= 0)
+    {
+      const char *term = getenv ("TERM");
+
+      if (term != nullptr && strcmp (term, "dumb") != 0)
+	{
+	  if (strstr (term, "256color") != nullptr
+	      || strstr (term, "direct") != nullptr)
+	    colors = 256;
+	  else if (strstr (term, "ansi") != nullptr
+		   || strstr (term, "xterm") != nullptr
+		   || strstr (term, "screen") != nullptr
+		   || strstr (term, "vt100") != nullptr
+		   || strstr (term, "linux") != nullptr
+		   || strstr (term, "rxvt") != nullptr)
+	    colors = 8;
+	}
+    }
+#endif
+  return colors;
 }
 
 /* See inferior.h.  */

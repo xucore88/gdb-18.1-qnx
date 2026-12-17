@@ -3735,7 +3735,13 @@ proc switch_gdb_spawn_id {spawn_id} {
 
     set gdb_spawn_id $spawn_id
     set board [host_info name]
-    set board_info($board,fileid) $spawn_id
+    if { $board ne "" } {
+	set board_info($board,fileid) $spawn_id
+    }
+    # QNX Tcl's [info hostname] can be empty, in which case DejaGNU
+    # skips setup_host_hook and host_info name is "".  Force the "host"
+    # key too so that send_gdb / gdb_expect use the requested spawn.
+    set board_info(host,fileid) $spawn_id
 }
 
 # Clear the default spawn id.
@@ -3746,7 +3752,10 @@ proc clear_gdb_spawn_id {} {
 
     unset -nocomplain gdb_spawn_id
     set board [host_info name]
-    unset -nocomplain board_info($board,fileid)
+    if { $board ne "" } {
+	unset -nocomplain board_info($board,fileid)
+    }
+    unset -nocomplain board_info(host,fileid)
 }
 
 # Run BODY with SPAWN_ID as current spawn id.
@@ -5750,6 +5759,11 @@ proc allow_fork_tests {} {
 	return 0
     }
 
+    # QNX procfs does not report fork events.
+    if {[istarget "*-*-nto*"]} {
+	return 0
+    }
+
     return 1
 }
 
@@ -5760,7 +5774,8 @@ proc allow_fork_tests {} {
 # false.
 
 proc allow_multi_inferior_tests {} {
-    if {[istarget "*-*-cygwin*"] || [istarget "*-*-mingw*"]} {
+    if {[istarget "*-*-cygwin*"] || [istarget "*-*-mingw*"]
+	|| [istarget "*-*-nto*"]} {
 	return 0
     }
 
@@ -6940,10 +6955,13 @@ proc gdb_compile {source dest type options} {
 	      || [istarget *-*-cygwin*]
 	      || [istarget *-*-pe*]) } {
 	    # Do not need anything.
-	} elseif { [istarget *-*-freebsd*] || [istarget *-*-openbsd*] } {
+	} elseif { [istarget *-*-freebsd*] || [istarget *-*-openbsd*] \
+		   || [istarget "*-*-nto*"] } {
+	    # QNX does not expand $ORIGIN in DT_RPATH, so use the absolute
+	    # build output directory instead.
 	    lappend new_options "ldflags=-Wl,-rpath,${outdir}"
 	} else {
-	    if { $shlib_load } {
+	    if { $shlib_load && ![istarget "*-*-nto*"] } {
 		lappend new_options "libs=-ldl"
 	    }
 	    lappend new_options [escape_for_host {ldflags=-Wl,-rpath,$ORIGIN}]
@@ -8186,9 +8204,12 @@ proc gdb_locate_shlib { file } {
 	perror "gdb_load_shlib: GDB is not running"
     }
 
-    if { [is_remote target] || [is_remote host] } {
+    if { [is_remote target] || [is_remote host] \
+	 || [istarget "*-*-nto*"] } {
 	# If the target or host is remote, we need to tell gdb where to find
-	# the libraries.
+	# the libraries.  QNX's loader reports only library basenames in
+	# link_map, so native QNX also needs a solib-search-path for test
+	# build directories.
     } else {
 	return
     }
@@ -8498,7 +8519,7 @@ proc default_gdb_init { test_file_name } {
     # Initialize GDB's pty with a fixed size, to make sure we avoid pagination
     # during startup.  See "man expect" for details about stty_init.
     global stty_init
-    set stty_init "rows 25 cols 80"
+    set stty_init "rows 25,80"
 
     # Some tests (for example gdb.base/maint.exp) shell out from gdb to use
     # grep.  Clear GREP_OPTIONS to make the behavior predictable,

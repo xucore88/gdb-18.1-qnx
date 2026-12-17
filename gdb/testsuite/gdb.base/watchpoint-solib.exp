@@ -53,6 +53,11 @@ if { [prepare_for_testing "prepare" $testfile $srcfile $exec_opts] != 0 } {
 
 gdb_load_shlib $lib_sl
 
+if {[istarget "*-*-nto*"]} {
+    gdb_test_no_output "set env LD_LIBRARY_PATH $shlibdir" \
+	"set LD_LIBRARY_PATH for watchpoint-solib library"
+}
+
 runto_main
 
 # Disable hardware watchpoints if necessary.

@@ -58,6 +58,11 @@ if { [prepare_for_testing "prepare" $testfile $srcfile $exec_opts] != 0 } {
 gdb_load_shlib $lib_sl
 gdb_load_shlib $lib_sl2
 
+if {[istarget "*-*-nto*"]} {
+    gdb_test_no_output "set env LD_LIBRARY_PATH $shlibdir" \
+	"set LD_LIBRARY_PATH for unload libraries"
+}
+
 #
 # Test setting a breakpoint in a dynamically loaded library which is
 # manually loaded and unloaded

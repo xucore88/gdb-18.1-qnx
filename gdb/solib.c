@@ -585,6 +585,9 @@ solib_map_sections (solib &so)
 	}
     }
 
+  if (!so.loaded_at_startup)
+    so.loaded_at_startup = current_inferior ()->in_initial_library_scan;
+
   /* Add the shared object's sections to the current set of file
      section tables.  Do this immediately after mapping the object so
      that later nodes in the list can query this object, as is needed
@@ -1439,6 +1442,17 @@ handle_solib_event (void)
      produced by breakpoint_re_set.  */
   target_terminal::ours_for_output ();
   solib_add (NULL, 0, auto_solib_add);
+#ifdef __QNXNTO__
+  /* The first shared-library event after starting an inferior maps the
+     libraries preloaded by the dynamic loader.  This pass is already
+     wrapped in the initial-library-scan scope by post_create_inferior,
+     but on QNX the preloaded libraries are not all visible until this
+     event.  Clear the flag once the initial sync has happened so that
+     objects loaded later via dlopen are not marked as startup
+     libraries (conservative, so a nested call from solib_add sees it).  */
+  if (current_inferior ()->in_initial_library_scan)
+    current_inferior ()->in_initial_library_scan = false;
+#endif
   target_terminal::inferior ();
 }
 

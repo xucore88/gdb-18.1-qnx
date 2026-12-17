@@ -72,23 +72,49 @@ proc test_command_line_new_ui_pending_input {} {
     }
 
     # Consume the initial prompt on the extra console.
-    with_spawn_id $extra_spawn_id {
-	set test "initial prompt on extra console"
-	gdb_test_multiple "" $test {
-	    -re "\r\nprint 3\r\n$gdb_prompt " {
-		pass $test
+    if {[istarget "*-*-nto*"]} {
+	# On QNX the pty echoes queued input as it is read by the new UI,
+	# after the initial prompt and before each command's result.
+	with_spawn_id $extra_spawn_id {
+	    set test "initial prompt on extra console"
+	    gdb_test_multiple "" $test {
+		-re "(?:^|\r\n)$gdb_prompt " {
+		    pass $test
+		}
 	    }
 	}
-    }
 
-    # Check that we see the result of the print commands in the extra
-    # UI.
-    with_spawn_id $extra_spawn_id {
-	for {set i 1} {$i <= $nprints} {incr i} {
-	    set test "print $i on extra console"
+	# Check that we see the result of the print commands in the extra
+	# UI.
+	with_spawn_id $extra_spawn_id {
+	    for {set i 1} {$i <= $nprints} {incr i} {
+		set test "print $i on extra console"
+		gdb_test_multiple "" $test {
+		    -re "print $i\r\n\\$$i = $i\r\n$gdb_prompt " {
+			pass "$test"
+		    }
+		}
+	    }
+	}
+    } else {
+	with_spawn_id $extra_spawn_id {
+	    set test "initial prompt on extra console"
 	    gdb_test_multiple "" $test {
-		-re " = $i\r\n$gdb_prompt " {
-		    pass "$test"
+		-re "\r\nprint 3\r\n$gdb_prompt " {
+		    pass $test
+		}
+	    }
+	}
+
+	# Check that we see the result of the print commands in the extra
+	# UI.
+	with_spawn_id $extra_spawn_id {
+	    for {set i 1} {$i <= $nprints} {incr i} {
+		set test "print $i on extra console"
+		gdb_test_multiple "" $test {
+		    -re " = $i\r\n$gdb_prompt " {
+			pass "$test"
+		    }
 		}
 	    }
 	}

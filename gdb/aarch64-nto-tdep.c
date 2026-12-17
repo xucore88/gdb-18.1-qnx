@@ -48,6 +48,8 @@
 #include <vector>
 #include <string>
 #include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
 
 /* QNX Neutrino AArch64 CPU context layout (see <aarch64/context.h>):
 
@@ -204,13 +206,33 @@ aarch64_nto_read_pmap (std::vector<aarch64_nto_map> &maps)
     return false;
 
   std::string filename = string_printf ("/proc/%d/pmap", pid);
-  gdb::unique_xmalloc_ptr<char> data
-    = target_fileio_read_stralloc (nullptr, filename.c_str ());
-  if (data == nullptr)
+  /* Native QNX GDB can read procfs directly.  target_fileio_read_stralloc
+     is not implemented by the native target, and falling back to
+     objfile_find_memory_regions produces a core file without anonymous
+     mappings such as the dynamic linker heap.  */
+  std::string raw;
+  int fd = ::open (filename.c_str (), O_RDONLY);
+  if (fd >= 0)
+    {
+      char buf[4096];
+      ssize_t n;
+      while ((n = ::read (fd, buf, sizeof (buf))) > 0)
+	raw.append (buf, n);
+      ::close (fd);
+    }
+  if (raw.empty ())
+    {
+      gdb::unique_xmalloc_ptr<char> data
+	= target_fileio_read_stralloc (nullptr, filename.c_str ());
+      if (data == nullptr)
+	return false;
+      raw = data.get ();
+    }
+  if (raw.empty ())
     return false;
 
   char *saveptr = nullptr;
-  for (char *line = strtok_r (data.get (), "\n", &saveptr);
+  for (char *line = strtok_r (raw.data (), "\n", &saveptr);
        line != nullptr;
        line = strtok_r (nullptr, "\n", &saveptr))
     {

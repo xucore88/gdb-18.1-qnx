@@ -109,6 +109,11 @@ struct solib : intrusive_list_node<solib>
   /* True if symbols have been read in.  */
   bool symbols_loaded = false;
 
+  /* True if this shared object was loaded during the initial library
+     scan when the inferior started (as opposed to later via dlopen).
+     Used on QNX to model the dynamic loader's symbol scope rules.  */
+  bool loaded_at_startup = false;
+
   /* objfile with symbols for a loaded library.  Target memory is read from
      ABFD.  OBJFILE may be NULL either before symbols have been loaded, if
      the file cannot be found or after the command "nosharedlibrary".  */

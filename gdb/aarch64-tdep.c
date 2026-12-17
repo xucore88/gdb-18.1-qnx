@@ -1051,8 +1051,11 @@ aarch64_scan_prologue (const frame_info_ptr &this_frame,
 
       cache->framereg = AARCH64_FP_REGNUM;
       cache->framesize = 16;
-      cache->saved_regs[29].set_addr (0);
-      cache->saved_regs[30].set_addr (8);
+      /* Saved registers are stored relative to the caller's SP (the value
+	 computed as prev_sp in aarch64_make_prologue_cache_1), i.e., 16 bytes
+	 below the current frame pointer.  */
+      cache->saved_regs[29].set_addr (-16);
+      cache->saved_regs[30].set_addr (-8);
     }
 }
 

@@ -221,11 +221,23 @@ new_ui_command (const char *args, int from_tty)
 
     /* Open specified terminal.  Note: we used to open it three times,
        once for each of stdin/stdout/stderr, but that does not work
-       with Windows named pipes.  */
+       with Windows named pipes.  On QNX, sharing one update-mode
+       FILE* between input and output is not reliable: after reading a
+       command with fgetc, subsequent writes are not delivered to the
+       pty.  Use separate streams for input, output and error there.  */
+#if defined(__QNXNTO__)
+    gdb_file_up instream = open_terminal_stream (tty_name);
+    gdb_file_up outstream = open_terminal_stream (tty_name);
+    gdb_file_up errstream = open_terminal_stream (tty_name);
+
+    std::unique_ptr<ui> ui
+      (new struct ui (instream.get (), outstream.get (), errstream.get ()));
+#else
     gdb_file_up stream = open_terminal_stream (tty_name);
 
     std::unique_ptr<ui> ui
       (new struct ui (stream.get (), stream.get (), stream.get ()));
+#endif
 
     ui->async = 1;
 
@@ -235,8 +247,14 @@ new_ui_command (const char *args, int from_tty)
 
     top_level_interpreter ()->pre_command_loop ();
 
-    /* Make sure the file is not closed.  */
+    /* Make sure the files are not closed.  */
+#if defined(__QNXNTO__)
+    instream.release ();
+    outstream.release ();
+    errstream.release ();
+#else
     stream.release ();
+#endif
 
     ui.release ();
   }

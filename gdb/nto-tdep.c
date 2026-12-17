@@ -409,6 +409,36 @@ public:
     svr4_solib_ops::relocate_section_addresses (so, sec);
   }
 
+  bool same (const solib &gdb, const solib &inferior) const override
+  {
+    lm_info_svr4 *lmg = static_cast<lm_info_svr4 *> (gdb.lm_info.get ());
+    lm_info_svr4 *lmi = static_cast<lm_info_svr4 *> (inferior.lm_info.get ());
+
+    if (lmg->l_addr_inferior != lmi->l_addr_inferior
+	|| lmg->debug_base != lmi->debug_base)
+      return false;
+
+    const char *gdb_name = gdb.original_name.c_str ();
+    const char *inferior_name = inferior.original_name.c_str ();
+    if (strcmp (gdb_name, inferior_name) == 0)
+      return true;
+
+    /* GDB initially identifies the QNX dynamic linker via the
+       executable's PT_INTERP name (/usr/lib/ldqnx-64.so.2, a symlink
+       to /proc/boot/ldqnx-64.so.2).  The running loader's link map
+       reports the canonical /proc/boot path.  Treat these as the same
+       library so the internal shlib-event breakpoint in ldqnx is not
+       disabled as belonging to an unloaded object.  */
+    const char *gb = strrchr (gdb_name, '/');
+    const char *ib = strrchr (inferior_name, '/');
+    gb = gb != nullptr ? gb + 1 : gdb_name;
+    ib = ib != nullptr ? ib + 1 : inferior_name;
+    if (strncmp (gb, "ldqnx", 5) == 0 && strncmp (ib, "ldqnx", 5) == 0)
+      return true;
+
+    return svr4_solib_ops::same (gdb, inferior);
+  }
+
   bool in_dynsym_resolve_code (CORE_ADDR pc) const override
   {
     if (in_plt_section (pc) || in_gnu_ifunc_stub (pc))

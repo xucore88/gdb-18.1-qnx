@@ -31,14 +31,14 @@ set shell_cmd "HOME=/dev/null /bin/sh"
 
 set test "spawn subshell from multi-line"
 gdb_test_multiple "if 1\nshell ${shell_cmd}\nend\nPS1=\"$shell_prompt\"" $test {
-    -re "PS1=\[^\r\n\]*\r\n$shell_prompt_re$" {
+    -re "PS1=\[^\r\n\]*\r+\n$shell_prompt_re$" {
 	pass $test
 
 	# Now check that shell input works and that echo is enabled.
 	set test "shell input works"
 	send_gdb "echo foo\n"
 	gdb_expect {
-	    -re "^echo foo\r\nfoo\r\n$shell_prompt_re$" {
+	    -re "^echo foo\r+\nfoo\r+\n$shell_prompt_re$" {
 		pass $test
 	    }
 	    timeout {

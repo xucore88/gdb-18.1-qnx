@@ -6600,9 +6600,26 @@ symbol::get_maybe_copied_address () const
   gdb_assert (this->loc_class () == LOC_STATIC);
 
   const char *linkage_name = this->linkage_name ();
+  struct objfile *sym_objfile = this->objfile ();
   bound_minimal_symbol minsym
-    = lookup_minimal_symbol_linkage (this->objfile ()->pspace (), linkage_name,
-				     false, false);
+    = lookup_minimal_symbol_linkage (sym_objfile->pspace (), linkage_name,
+				     false, true);
+  if (minsym.minsym != nullptr)
+    return minsym.value_address ();
+
+#ifdef __QNXNTO__
+  /* QNX's loader resolves references from objects loaded at startup
+     through the global link-map order (so an earlier shared library
+     can interpose a definition), but references from objects loaded
+     later with dlopen's default local scope prefer their own
+     definition over other shared libraries.  */
+  solib *so = sym_objfile->first_solib ();
+  if (so != nullptr && !so->loaded_at_startup)
+    return this->m_value.address;
+#endif
+
+  minsym = lookup_minimal_symbol_linkage (sym_objfile->pspace (), linkage_name,
+					  false, false);
   if (minsym.minsym != nullptr)
     return minsym.value_address ();
 

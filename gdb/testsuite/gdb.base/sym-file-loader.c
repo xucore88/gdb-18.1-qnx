@@ -140,6 +140,8 @@ load (uint8_t *addr, Elf_External_Phdr *phdr, struct segment *tail_seg)
 
 #ifdef __linux__
 # define SELF_LINK "/proc/self/exe"
+#elif defined __QNXNTO__
+# include <fcntl.h>
 #elif defined NETBSD
 # define SELF_LINK "/proc/curproc/exe"
 #elif defined __OpenBSD__ || defined __FreeBSD__ || defined __DragonFly__
@@ -159,7 +161,25 @@ get_origin (void)
 
   if (self_path_len == 0)
     {
-#ifdef SELF_LINK
+#ifdef __QNXNTO__
+      int fd = open ("/proc/self/exefile", O_RDONLY);
+      if (fd >= 0)
+	{
+	  self_path_len = read (fd, self_path, PATH_MAX - 1);
+	  close (fd);
+	}
+      else
+	self_path_len = -1;
+      if (self_path_len != -1)
+	{
+	  char *dirsep;
+
+	  self_path[self_path_len] = '\0';
+	  dirsep = strrchr (self_path, '/');
+	  if (dirsep != NULL)
+	    *dirsep = '\0';
+	}
+#elif defined SELF_LINK
       self_path_len = readlink (SELF_LINK, self_path, PATH_MAX - 1);
       if (self_path_len != -1)
 	{

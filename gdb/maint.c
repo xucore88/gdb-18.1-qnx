@@ -35,6 +35,9 @@
 #include "top.h"
 #include "maint.h"
 #include "gdbsupport/selftest.h"
+#ifdef __QNXNTO__
+#include <malloc.h>
+#endif
 #include "inferior.h"
 #include "gdbsupport/thread-pool.h"
 #include "event-top.h"
@@ -1045,10 +1048,22 @@ scoped_command_stats::~scoped_command_stats ()
 
   if (m_space_enabled && per_command_space)
     {
-#ifdef HAVE_USEFUL_SBRK
+#if defined(HAVE_USEFUL_SBRK)
       char *lim = (char *) sbrk (0);
 
       long space_now = lim - lim_at_start;
+      long space_diff = space_now - m_start_space;
+
+      gdb_printf (gdb_stdlog,
+		  !m_msg_type
+		  ? _("Space used: %ld (%s%ld during startup)\n")
+		  : _("Space used: %ld (%s%ld for this command)\n"),
+		  space_now,
+		  (space_diff >= 0 ? "+" : ""),
+		  space_diff);
+#elif defined(__QNXNTO__)
+      /* QNX has no usable sbrk(), so report malloc arena usage.  */
+      long space_now = (long) mallinfo ().uordblks;
       long space_diff = space_now - m_start_space;
 
       gdb_printf (gdb_stdlog,
@@ -1088,6 +1103,9 @@ scoped_command_stats::scoped_command_stats (bool msg_type)
 #ifdef HAVE_USEFUL_SBRK
       char *lim = (char *) sbrk (0);
       m_start_space = lim - lim_at_start;
+      m_space_enabled = true;
+#elif defined(__QNXNTO__)
+      m_start_space = (long) mallinfo ().uordblks;
       m_space_enabled = true;
 #endif
     }

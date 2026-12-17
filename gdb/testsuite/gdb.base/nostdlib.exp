@@ -28,6 +28,10 @@ set compile {
 }
 
 foreach_with_prefix pie { "nopie" "pie" } {
+    if { $pie == "nopie" && [istarget "*-*-nto*"] } {
+	unsupported "QNX loader does not execute non-PIE images"
+	continue
+    }
     # OPTS and BINFILE are used by the COMPILE string (defined above)
     # when it is evaluated below.
     set opts [list debug additional_flags=-nostdlib $pie]

@@ -76,6 +76,11 @@ proc do_test { lib1opts lib2opts lib1first } {
 	set exec_opts [list debug shlib=${lib2} shlib=${lib1}]
 	set expected_file ${libfile2}
     }
+    if {[istarget "*-*-nto*"]} {
+	# QNX dynamic linker gives a strong definition precedence over a
+	# weak definition even when the weak library was loaded first.
+	set expected_file ${libfile2}
+    }
 
     if { [gdb_compile_shlib ${lib1src} ${lib1} ${lib1opts}] != ""
 	 || [gdb_compile_shlib ${lib2src} ${lib2} ${lib2opts}] != ""

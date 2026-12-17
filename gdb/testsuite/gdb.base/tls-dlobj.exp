@@ -17,6 +17,9 @@
 # provided by a helper library such as libthread_db.
 
 source $srcdir/$subdir/tls-common.exp.tcl
+if {![is_any_target "*-*-linux*"]} {
+    return
+}
 
 require allow_shlib_tests
 

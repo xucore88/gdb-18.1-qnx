@@ -170,5 +170,9 @@ foreach_with_prefix mode { syscall signal fork } {
 	 && ( ![allow_xml_test] || ![supports_catch_syscall] ) } {
 	continue
     }
+    if { $mode == "fork" && [istarget "*-*-nto*"] } {
+	unsupported "catch fork is not supported on QNX"
+	continue
+    }
     run_test $mode
 }

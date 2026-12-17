@@ -48,7 +48,11 @@ if { [build_executable "build library" ${binlibfile} ${srclibfile} \
 clean_restart $executable
 gdb_load_shlib ${binlibfile}
 
-gdb_test_no_output "set env LD_LIBRARY_PATH=:"
+if {[istarget "*-*-nto*"]} {
+    gdb_test_no_output "set env LD_LIBRARY_PATH=."
+} else {
+    gdb_test_no_output "set env LD_LIBRARY_PATH=:"
+}
 gdb_test_no_output "set cwd ${binlibfiledir}" \
     "set cwd OBJDIR/${subdir}"
 

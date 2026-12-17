@@ -1035,7 +1035,13 @@ complete_files_symbols (completion_tracker &tracker,
 	}
     }
 
-  tracker.add_completions (std::move (fn_list));
+  /* Do not mix source file name completions with symbol completions
+     unless the user explicitly quoted the text as a file name.  System
+     debug symbol files (for example QNX .sym files) can contain source
+     file names that happen to share a prefix with a symbol, and mixing
+     them in would make expression completion ambiguous.  */
+  if (!fn_list.empty () && (quoted || !tracker.have_completions ()))
+    tracker.add_completions (std::move (fn_list));
 
   if (!tracker.have_completions ())
     {

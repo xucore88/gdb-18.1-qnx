@@ -55,6 +55,8 @@
 #include "gdbsupport/xml-utils.h"
 #include "gdbsupport/event-pipe.h"
 #include "gdbsupport/event-loop.h"
+#include "gdbsupport/common-inferior.h"
+#include "gdbsupport/gdb_tilde_expand.h"
 #include "inf-loop.h"
 #include "event-top.h"
 #include "extract-store-integer.h"
@@ -82,6 +84,12 @@ static std::vector<pthread_t> nto_held_threads;
    during an inferior call or "jump").  The QNX kernel does not report
    an execution breakpoint at the initial PC of a resume.  */
 static std::map<CORE_ADDR, int> nto_exec_breakpoints;
+
+/* Set once the inferior has been reported as exited or terminated by a
+   fatal signal.  GDB may still try to remove internal breakpoints after
+   that point; QNX procfs can no longer update them, and such failures
+   are expected rather than errors.  */
+static bool nto_process_exited;
 static bool nto_pending_bp_stop = false;
 static ptid_t nto_pending_bp_ptid;
 
@@ -1529,6 +1537,7 @@ nto_procfs_target::attach (const char *args, int from_tty)
   target_announce_attach (from_tty, pid);
 
   ptid_t ptid = do_attach (ptid_t (pid));
+  nto_process_exited = false;
   inf = current_inferior ();
   inferior_appeared (inf, pid);
   inf->attach_flag = true;
@@ -1545,7 +1554,12 @@ void
 nto_procfs_target::post_attach (int pid)
 {
   if (current_program_space->exec_bfd ())
-    solib_create_inferior_hook (0);
+    {
+      scoped_restore restore_in_initial_library_scan
+	= make_scoped_restore (&current_inferior ()->in_initial_library_scan,
+			       true);
+      solib_create_inferior_hook (0);
+    }
 }
 
 static ptid_t
@@ -1710,6 +1724,7 @@ nto_procfs_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,
 	ourstatus->set_exited (WIFEXITED (waitval) ? WEXITSTATUS (waitval) : 0);
       exit_signo = GDB_SIGNAL_0;
       nto_stop_consumed = true;
+      nto_process_exited = true;
       int tid = status.tid != 0 ? status.tid : 1;
       return ptid_t (inf_pid, 0, tid);
     }
@@ -1752,7 +1767,25 @@ nto_procfs_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,
   nto_inferior_data (NULL)->stopped_pc = status.ip;
 
   if (status.flags & _DEBUG_FLAG_SSTEP)
-    ourstatus->set_stopped (GDB_SIGNAL_TRAP);
+    {
+      /* A signal may arrive while the thread is being single-stepped
+	 (for example an alarm during a branch-to-self loop).  Do not
+	 hide it behind the step trap.  */
+      if ((status.why == _DEBUG_WHY_SIGNALLED
+	   || status.why == _DEBUG_WHY_FAULTED)
+	  && status.info.si_signo != SIGTRAP
+	  && status.info.si_signo != 0)
+	{
+	  ourstatus->set_stopped
+	    (gdb_signal_from_host (status.info.si_signo));
+	  if (status.why == _DEBUG_WHY_FAULTED)
+	    exit_signo = ourstatus->sig ();
+	  else
+	    exit_signo = GDB_SIGNAL_0;
+	}
+      else
+	ourstatus->set_stopped (GDB_SIGNAL_TRAP);
+    }
   /* Was it a breakpoint?  */
   else if (status.flags & _DEBUG_FLAG_TRACE)
     ourstatus->set_stopped (GDB_SIGNAL_TRAP);
@@ -1836,6 +1869,9 @@ nto_procfs_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,
     nto_last_passed_signal = GDB_SIGNAL_0;
     if (ourstatus->kind () != TARGET_WAITKIND_IGNORE)
       nto_stop_consumed = true;
+    if (ourstatus->kind () == TARGET_WAITKIND_EXITED
+	|| ourstatus->kind () == TARGET_WAITKIND_SIGNALLED)
+      nto_process_exited = true;
     return ptid_t (pid, 0, tid);
   }
 }
@@ -2094,9 +2130,19 @@ nto_procfs_target::insert_breakpoint (struct gdbarch *gdbarch,
 				      struct bp_target_info *bp_tgt)
 {
   bp_tgt->placed_address = bp_tgt->reqstd_address;
+  auto it = nto_exec_breakpoints.find (bp_tgt->placed_address);
+  if (it != nto_exec_breakpoints.end ())
+    {
+      /* The kernel has a single breakpoint entry per address, but GDB
+	 can place several locations at the same address (for example a
+	 user breakpoint and a step-resume breakpoint).  Refcount the
+	 logical locations and only update the kernel on 0->1 and 1->0.  */
+      it->second++;
+      return 0;
+    }
   int ret = procfs_breakpoint (bp_tgt->placed_address, _DEBUG_BREAK_EXEC, 0);
   if (ret == 0)
-    nto_exec_breakpoints[bp_tgt->placed_address]++;
+    nto_exec_breakpoints[bp_tgt->placed_address] = 1;
   return ret;
 }
 
@@ -2105,14 +2151,19 @@ nto_procfs_target::remove_breakpoint (struct gdbarch *gdbarch,
 				      struct bp_target_info *bp_tgt,
 				      enum remove_bp_reason reason)
 {
-  int ret = procfs_breakpoint (bp_tgt->placed_address, _DEBUG_BREAK_EXEC, -1);
-  if (ret == 0)
+  auto it = nto_exec_breakpoints.find (bp_tgt->placed_address);
+  if (it != nto_exec_breakpoints.end ())
     {
-      auto it = nto_exec_breakpoints.find (bp_tgt->placed_address);
-      if (it != nto_exec_breakpoints.end () && --it->second == 0)
-	nto_exec_breakpoints.erase (it);
+      if (it->second > 1)
+	{
+	  it->second--;
+	  return 0;
+	}
+      nto_exec_breakpoints.erase (it);
     }
-  return ret;
+  if (nto_process_exited || ctl_fd == -1)
+    return 0;
+  return procfs_breakpoint (bp_tgt->placed_address, _DEBUG_BREAK_EXEC, -1);
 }
 
 int
@@ -2131,6 +2182,13 @@ int
 nto_procfs_target::remove_hw_breakpoint (struct gdbarch *gdbarch,
 					 struct bp_target_info *bp_tgt)
 {
+  if (nto_process_exited || ctl_fd == -1)
+    {
+      auto it = nto_exec_breakpoints.find (bp_tgt->placed_address);
+      if (it != nto_exec_breakpoints.end () && --it->second == 0)
+	nto_exec_breakpoints.erase (it);
+      return 0;
+    }
   int ret = procfs_breakpoint (bp_tgt->placed_address,
 			       _DEBUG_BREAK_EXEC | _DEBUG_BREAK_HW, -1);
   if (ret == 0)
@@ -2198,7 +2256,11 @@ nto_procfs_target::resume (ptid_t ptid, int step, enum gdb_signal signo)
       rptid = inferior_ptid;
     procfs_set_thread (rptid);
 
-    if (!step && !nto_exec_breakpoints.empty ())
+    /* The synthetic hit emulation is for a normal resume/jump/i-call
+       that starts at a breakpoint address.  When delivering a signal,
+       the signal must be allowed to run (and its handler/trampoline
+       may lead back to a breakpoint at the interrupted PC).  */
+    if (!step && signo == GDB_SIGNAL_0 && !nto_exec_breakpoints.empty ())
       {
 	union
 	{
@@ -2279,7 +2341,19 @@ nto_procfs_target::resume (ptid_t ptid, int step, enum gdb_signal signo)
 	}
     }
   else
-    run.flags |= _DEBUG_RUN_CLRSIG | _DEBUG_RUN_CLRFLT;
+    {
+      /* Always clear the reported fault/stop reason so we do not stop
+	 on it again immediately.  Do not clear pending signals unless
+	 the previous stop was itself a signal stop: a signal (such as
+	 an alarm) may arrive while the inferior is stopped at a
+	 breakpoint or single-step trap, and clearing it here would
+	 silently lose it.  */
+      devctl (ctl_fd, DCMD_PROC_STATUS, &status, sizeof (status), 0);
+      run.flags |= _DEBUG_RUN_CLRFLT;
+      if ((status.flags & _DEBUG_FLAG_ISTOP)
+	  && status.why == _DEBUG_WHY_SIGNALLED)
+	run.flags |= _DEBUG_RUN_CLRSIG;
+    }
 
   errno = devctl (ctl_fd, DCMD_PROC_RUN, &run, sizeof (run), 0);
   if (errno != EOK)
@@ -2468,7 +2542,41 @@ nto_procfs_target::create_inferior (const char *exec_file,
   if (disable_randomization && nto_self_has_aslr ())
     inherit.flags |= SPAWN_ASLR_INVERT;
   inherit.pgroup = SPAWN_NEWPGROUP;
+
+  /* QNX spawnp has no working-directory field in struct inheritance
+     (the POSIX_SPAWN_SETCWD / posix_spawnattr_setcwd_np interface is
+     only available through posix_spawn).  Temporarily change GDB's
+     working directory around spawn so the child inherits the inferior
+     cwd selected with "set cwd".  */
+  std::string inferior_cwd = get_inferior_cwd ();
+  std::string saved_cwd;
+  bool restore_cwd = false;
+  if (!inferior_cwd.empty ())
+    {
+      inferior_cwd = gdb_tilde_expand (inferior_cwd);
+      char cwdbuf[PATH_MAX];
+      if (getcwd (cwdbuf, sizeof (cwdbuf)) != nullptr)
+	{
+	  saved_cwd = cwdbuf;
+	  restore_cwd = true;
+	}
+      if (chdir (inferior_cwd.c_str ()) < 0)
+	{
+	  int saved_errno = errno;
+	  xfree (args);
+	  sigprocmask (SIG_SETMASK, &oldmask, NULL);
+	  error (_("Error setting inferior cwd to %s: %d (%s)"),
+		 inferior_cwd.c_str (), saved_errno,
+		 safe_strerror (saved_errno));
+	}
+    }
+
   pid = spawnp (argv[0], 3, fds, &inherit, argv, env);
+  int spawn_errno = errno;
+  if (restore_cwd && chdir (saved_cwd.c_str ()) < 0)
+    warning (_("Error restoring GDB working directory to %s: %d (%s)"),
+	     saved_cwd.c_str (), errno, safe_strerror (errno));
+  errno = spawn_errno;
   xfree (args);
 
   sigprocmask (SIG_SETMASK, &oldmask, NULL);
@@ -2491,6 +2599,7 @@ nto_procfs_target::create_inferior (const char *exec_file,
     inf->push_target (this);
 
   ptid_t ptid = do_attach (ptid_t (pid));
+  nto_process_exited = false;
   update_thread_list ();
   switch_to_thread (current_inferior ()->find_thread (ptid));
 
@@ -2507,7 +2616,15 @@ nto_procfs_target::create_inferior (const char *exec_file,
   if (current_program_space->exec_bfd () != NULL
       || (current_program_space->symfile_object_file != NULL
 	  && current_program_space->symfile_object_file->obfd != NULL))
-    solib_create_inferior_hook (0);
+    {
+      /* Keep this set until the first shared-library event is processed
+	 (see handle_solib_event).  The initial solib_create_inferior_hook
+	 below can only see the dynamic loader because the child has not
+	 finished exec'ing yet; the preloaded libraries are mapped at the
+	 first loader event.  */
+      current_inferior ()->in_initial_library_scan = true;
+      solib_create_inferior_hook (0);
+    }
 }
 
 void

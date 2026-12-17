@@ -186,6 +186,12 @@ proc_with_prefix test_for_hint_with_width { width load_exec with_style } {
 
     save_vars { GDBFLAGS } {
 	append GDBFLAGS " -eiex \"set width $width\" -eiex \"set height 0\""
+	if { [istarget "*-*-nto*"] } {
+	    # The QNX C locale reports a UTF-8 codeset, which makes GDB use
+	    # Unicode box drawing when styling is enabled, while this test
+	    # expects the ASCII box.
+	    append GDBFLAGS " -eiex \"set style emoji off\""
+	}
 	if { $load_exec } {
 	    append GDBFLAGS " \"$::binfile\""
 	}
