@@ -51,6 +51,10 @@ extern void dummy_frame_pop (frame_id dummy_id, thread_info *thread);
 
 extern void dummy_frame_discard (frame_id dummy_id, thread_info *thread);
 
+/* Return the number of dummy frames pushed for THREAD.  */
+
+extern int dummy_frame_count (thread_info *thread);
+
 /* If the PC falls in a dummy frame, return a dummy frame
    unwinder.  */
 

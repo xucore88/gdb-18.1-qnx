@@ -230,6 +230,22 @@ dummy_frame_discard (struct frame_id dummy_id, thread_info *thread)
 
 /* See dummy-frame.h.  */
 
+int
+dummy_frame_count (thread_info *thread)
+{
+  int count = 0;
+
+  for (struct dummy_frame *dummy = dummy_frame_stack;
+       dummy != nullptr;
+       dummy = dummy->next)
+    if (dummy->id.thread == thread)
+      ++count;
+
+  return count;
+}
+
+/* See dummy-frame.h.  */
+
 void
 register_dummy_frame_dtor (frame_id dummy_id, thread_info *thread,
 			   dummy_frame_dtor_ftype *dtor, void *dtor_data)

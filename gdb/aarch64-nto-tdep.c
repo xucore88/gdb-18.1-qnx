@@ -33,6 +33,21 @@
 #include "tramp-frame.h"
 
 #include "nto-tdep.h"
+#include "gdbsupport/gdb_signals.h"
+#include "exceptions.h"
+#include "gcore.h"
+#include "gcore-elf.h"
+#include "gdbthread.h"
+#include "inferior.h"
+#include "progspace.h"
+#include "target.h"
+#include "gdbtypes.h"
+#include "elf-bfd.h"
+#include "gdbsupport/gdb_obstack.h"
+#include "gdbsupport/common-utils.h"
+#include <vector>
+#include <string>
+#include <cstdlib>
 
 /* QNX Neutrino AArch64 CPU context layout (see <aarch64/context.h>):
 
@@ -167,6 +182,224 @@ aarch64_nto_regset_fill (const struct regcache *regcache, int regset,
   return -1;
 }
 
+
+/* Read the QNX procfs textual mapping table for the current inferior.  */
+
+struct aarch64_nto_map
+{
+  CORE_ADDR vaddr;
+  unsigned long size;
+  unsigned long offset;
+  int prot;
+  std::string path;
+};
+
+static bool
+aarch64_nto_read_pmap (std::vector<aarch64_nto_map> &maps)
+{
+  if (current_inferior ()->fake_pid_p)
+    return false;
+  int pid = current_inferior ()->pid;
+  if (pid <= 0)
+    return false;
+
+  std::string filename = string_printf ("/proc/%d/pmap", pid);
+  gdb::unique_xmalloc_ptr<char> data
+    = target_fileio_read_stralloc (nullptr, filename.c_str ());
+  if (data == nullptr)
+    return false;
+
+  char *saveptr = nullptr;
+  for (char *line = strtok_r (data.get (), "\n", &saveptr);
+       line != nullptr;
+       line = strtok_r (nullptr, "\n", &saveptr))
+    {
+      if (strncmp (line, "vaddr,", 6) == 0)
+	continue;
+
+      unsigned long long vaddr, size, offset;
+      unsigned int flags, prot;
+      if (sscanf (line, "%llx,%llx,%x,%x,%*x,%*x,%*x,%llx",
+		  &vaddr, &size, &flags, &prot, &offset) < 4)
+	continue;
+      if (size == 0)
+	continue;
+
+      /* Extract the path field (the 13th field, after 12 commas).  */
+      const char *p = line;
+      int commas = 0;
+      while (*p != '\0' && commas < 12)
+	{
+	  if (*p == ',')
+	    commas++;
+	  p++;
+	}
+      std::string path;
+      if (commas == 12)
+	{
+	  const char *end = strchr (p, ',');
+	  if (end != nullptr)
+	    path.assign (p, end - p);
+	}
+
+      aarch64_nto_map map;
+      map.vaddr = (CORE_ADDR) vaddr;
+      map.size = (unsigned long) size;
+      map.offset = (unsigned long) offset;
+      map.prot = (int) prot;
+      map.path = path;
+      maps.push_back (std::move (map));
+    }
+
+  return true;
+}
+
+static bool
+aarch64_nto_find_memory_regions (struct gdbarch *gdbarch,
+				 find_memory_region_ftype func)
+{
+  std::vector<aarch64_nto_map> maps;
+  if (!aarch64_nto_read_pmap (maps))
+    return false;
+
+  for (const aarch64_nto_map &map : maps)
+    {
+      bool read = (map.prot & 1) != 0;
+      bool write = (map.prot & 2) != 0;
+      bool exec = (map.prot & 4) != 0;
+      if (!read && !write && !exec)
+	continue;
+
+      if (!func (map.vaddr, map.size, read, write, exec, true, false, false))
+	return false;
+    }
+  return true;
+}
+
+static void
+aarch64_nto_make_mappings_note (struct gdbarch *gdbarch, bfd *obfd,
+				gdb::unique_xmalloc_ptr<char> &note_data,
+				int *note_size)
+{
+  std::vector<aarch64_nto_map> maps;
+  if (!aarch64_nto_read_pmap (maps))
+    return;
+
+  struct type *long_type = builtin_type (gdbarch)->builtin_long;
+  gdb_byte buf[sizeof (ULONGEST)];
+  auto_obstack data_obstack, filename_obstack;
+  ULONGEST count = 0;
+
+  obstack_blank (&data_obstack, long_type->length ());
+  pack_long (buf, long_type, 1);
+  obstack_grow (&data_obstack, buf, long_type->length ());
+
+  for (const aarch64_nto_map &map : maps)
+    {
+      if (map.path.empty ())
+	continue;
+      ++count;
+      pack_long (buf, long_type, map.vaddr);
+      obstack_grow (&data_obstack, buf, long_type->length ());
+      pack_long (buf, long_type, map.vaddr + map.size);
+      obstack_grow (&data_obstack, buf, long_type->length ());
+      pack_long (buf, long_type, map.offset);
+      obstack_grow (&data_obstack, buf, long_type->length ());
+      obstack_grow_str0 (&filename_obstack, map.path.c_str ());
+    }
+
+  if (count == 0)
+    return;
+
+  pack_long ((gdb_byte *) obstack_base (&data_obstack), long_type, count);
+  obstack_grow (&data_obstack, obstack_base (&filename_obstack),
+		obstack_object_size (&filename_obstack));
+  note_data.reset (elfcore_write_file_note (obfd, note_data.release (),
+					    note_size,
+					    obstack_base (&data_obstack),
+					    obstack_object_size (&data_obstack)));
+}
+
+static gdb::unique_xmalloc_ptr<char>
+aarch64_nto_make_corefile_notes (struct gdbarch *gdbarch, bfd *obfd,
+				 int *note_size)
+{
+  gdb::unique_xmalloc_ptr<char> note_data;
+
+  if (!gdbarch_iterate_over_regset_sections_p (gdbarch))
+    return nullptr;
+
+  struct elf_internal_linux_prpsinfo prpsinfo;
+  memset (&prpsinfo, 0, sizeof (prpsinfo));
+  prpsinfo.pr_pid = current_inferior ()->pid;
+  const char *exec = current_program_space->exec_filename ();
+  if (exec == nullptr)
+    exec = "a.out";
+  strncpy (prpsinfo.pr_fname, lbasename (exec),
+	   sizeof (prpsinfo.pr_fname) - 1);
+  std::string psargs = exec;
+  if (!current_inferior ()->args ().empty ())
+    psargs += " " + current_inferior ()->args ();
+  strncpy (prpsinfo.pr_psargs, psargs.c_str (),
+	   sizeof (prpsinfo.pr_psargs) - 1);
+  note_data.reset (elfcore_write_linux_prpsinfo64 (obfd,
+						   note_data.release (),
+						   note_size, &prpsinfo));
+
+  try
+    {
+      update_thread_list ();
+    }
+  catch (const gdb_exception_error &e)
+    {
+      exception_print (gdb_stderr, e);
+    }
+
+  thread_info *signalled_thr = gcore_find_signalled_thread ();
+  gdb_signal stop_signal = signalled_thr != nullptr
+    ? signalled_thr->stop_signal () : GDB_SIGNAL_0;
+
+  auto add_thread = [&] (thread_info *thr)
+    {
+      struct gdbarch *thr_gdbarch
+	= target_thread_architecture (thr->ptid);
+      gcore_elf_build_thread_register_notes (thr_gdbarch, thr, stop_signal,
+					     obfd, &note_data, note_size);
+    };
+
+  if (signalled_thr != nullptr)
+    add_thread (signalled_thr);
+  for (thread_info &thr : current_inferior ()->non_exited_threads ())
+    {
+      if (&thr == signalled_thr)
+	continue;
+      add_thread (&thr);
+    }
+
+  if (!note_data)
+    return nullptr;
+
+  std::optional<gdb::byte_vector> auxv
+    = target_read_alloc (current_inferior ()->top_target (),
+			 TARGET_OBJECT_AUXV, NULL);
+  if (auxv && !auxv->empty ())
+    {
+      note_data.reset (elfcore_write_note (obfd, note_data.release (),
+					   note_size, "CORE", NT_AUXV,
+					   auxv->data (), auxv->size ()));
+      if (!note_data)
+	return nullptr;
+    }
+
+  aarch64_nto_make_mappings_note (gdbarch, obfd, note_data, note_size);
+
+  if (signalled_thr != nullptr)
+    gdbarch = target_thread_architecture (signalled_thr->ptid);
+  gcore_elf_make_tdesc_note (gdbarch, obfd, &note_data, note_size);
+
+  return note_data;
+}
+
 /* Signal trampoline support.  On QNX Neutrino, the kernel creates a signal
    frame and the handler returns through __signalstub.  The saved context
    pointer is stored at sp + 0x38, and the mcontext starts at offset 0x30
@@ -255,6 +488,9 @@ static const struct tramp_frame aarch64_nto_sigframe =
   SIGTRAMP_FRAME,
   4,
   {
+    /* __signalstub returns from the handler here:
+       mov x0, x19.  */
+    { 0xaa1303e0, ULONGEST_MAX },
     { TRAMP_SENTINEL_INSN, ULONGEST_MAX }
   },
   aarch64_nto_sigframe_init,
@@ -317,6 +553,16 @@ aarch64_nto_core_read_description (struct gdbarch *gdbarch,
   return aarch64_read_description (features);
 }
 
+/* Implement the "read_description" target_ops method.  */
+
+static const struct target_desc *
+aarch64_nto_read_description ()
+{
+  aarch64_features features;
+
+  return aarch64_read_description (features);
+}
+
 static void
 init_aarch64_nto_ops (void)
 {
@@ -328,6 +574,20 @@ init_aarch64_nto_ops (void)
   nto_register_area = aarch64_nto_register_area;
   nto_regset_fill = aarch64_nto_regset_fill;
   nto_fetch_link_map_offsets = NULL;
+  nto_read_description = aarch64_nto_read_description;
+}
+
+static enum gdb_signal
+aarch64_nto_signal_from_target (struct gdbarch *gdbarch, int signo)
+{
+  return gdb_signal_from_host (signo);
+}
+
+static int
+aarch64_nto_signal_to_target (struct gdbarch *gdbarch,
+			      enum gdb_signal signal)
+{
+  return gdb_signal_to_host (signal);
 }
 
 static void
@@ -357,6 +617,14 @@ aarch64_nto_init_abi (struct gdbarch_info info, struct gdbarch *gdbarch)
     (gdbarch, aarch64_nto_iterate_over_regset_sections);
   set_gdbarch_core_read_description
     (gdbarch, aarch64_nto_core_read_description);
+  set_gdbarch_gdb_signal_from_target (gdbarch,
+				      aarch64_nto_signal_from_target);
+  set_gdbarch_gdb_signal_to_target (gdbarch,
+				    aarch64_nto_signal_to_target);
+  set_gdbarch_find_memory_regions (gdbarch,
+				   aarch64_nto_find_memory_regions);
+  set_gdbarch_make_corefile_notes (gdbarch,
+				   aarch64_nto_make_corefile_notes);
 }
 
 INIT_GDB_FILE (aarch64_nto_tdep)

@@ -46,6 +46,7 @@ Boston, MA 02110-1301, USA.  */
 #include <errno.h>
 #include <fnmatch.h>
 #include <safe-ctype.h>
+#include <string.h>
 
 /* Comment out all this code if we are using the GNU C Library, and are not
    actually compiling the library itself.  This code is part of the GNU C
@@ -61,6 +62,72 @@ Boston, MA 02110-1301, USA.  */
 #if !defined(__GNU_LIBRARY__) && !defined(STDC_HEADERS)
 extern int errno;
 #endif
+
+/* Return nonzero if character C is a member of the POSIX character
+   class NAME (of length LEN).  */
+
+static int
+fnmatch_char_class (const char *name, size_t len, unsigned char c, int flags)
+{
+#define FNMATCH_CLASS_IS(NAME) \
+  (len == sizeof (NAME) - 1 && memcmp (name, NAME, len) == 0)
+
+  if (FNMATCH_CLASS_IS ("alpha"))
+    return ISALPHA (c);
+  if (FNMATCH_CLASS_IS ("alnum"))
+    return ISALNUM (c);
+  if (FNMATCH_CLASS_IS ("blank"))
+    return ISBLANK (c);
+  if (FNMATCH_CLASS_IS ("cntrl"))
+    return ISCNTRL (c);
+  if (FNMATCH_CLASS_IS ("digit"))
+    return ISDIGIT (c);
+  if (FNMATCH_CLASS_IS ("graph"))
+    return ISGRAPH (c);
+  if (FNMATCH_CLASS_IS ("lower"))
+    return ISLOWER (c) || ((flags & FNM_CASEFOLD) && ISUPPER (c));
+  if (FNMATCH_CLASS_IS ("print"))
+    return ISPRINT (c);
+  if (FNMATCH_CLASS_IS ("punct"))
+    return ISPUNCT (c);
+  if (FNMATCH_CLASS_IS ("space"))
+    return ISSPACE (c);
+  if (FNMATCH_CLASS_IS ("upper"))
+    return ISUPPER (c) || ((flags & FNM_CASEFOLD) && ISLOWER (c));
+  if (FNMATCH_CLASS_IS ("xdigit"))
+    return ISXDIGIT (c);
+  return 0;
+
+#undef FNMATCH_CLASS_IS
+}
+
+/* Return nonzero if the bracket expression starting at P (just after
+   the opening '[') is properly terminated by a closing ']'.  */
+
+static int
+fnmatch_bracket_has_end (const char *p, int flags)
+{
+  /* A ']' immediately after '[' (or after a leading '!' or '^') is a
+     literal character, not the end of the bracket expression.  */
+  if (*p == '!' || *p == '^')
+    ++p;
+  if (*p == ']')
+    ++p;
+  while (*p != '\0')
+    {
+      if (!(flags & FNM_NOESCAPE) && *p == '\\')
+	{
+	  if (p[1] == '\0')
+	    return 0;
+	  p += 2;
+	  continue;
+	}
+      if (*p == ']')
+	return 1;
+      ++p;
+    }
+  return 0;
+}
 
 /* Match STRING against the filename pattern PATTERN, returning zero if
    it matches, nonzero if not.  */
@@ -133,6 +200,14 @@ fnmatch (const char *pattern, const char *string, int flags)
 		(n == string || ((flags & FNM_FILE_NAME) && n[-1] == '/')))
 	      return FNM_NOMATCH;
 
+	    if (!fnmatch_bracket_has_end (p, flags))
+	      {
+		/* An unmatched '[' is treated as a literal character.  */
+		if (*n != '[')
+		  return FNM_NOMATCH;
+		break;
+	      }
+
 	    negate = (*p == '!' || *p == '^');
 	    if (negate)
 	      ++p;
@@ -141,6 +216,30 @@ fnmatch (const char *pattern, const char *string, int flags)
 	    for (;;)
 	      {
 		register unsigned char cstart = c, cend = c;
+
+		/* POSIX character class, e.g. [:digit:].  */
+		if (c == '[' && *p == ':')
+		  {
+		    const char *name = p + 1;
+		    const char *q = name;
+
+		    while (*q != '\0' && *q != ':')
+		      ++q;
+		    if (*q == ':' && q[1] == ']')
+		      {
+			int matched_class
+			  = fnmatch_char_class (name, q - name,
+						(unsigned char) *n, flags);
+
+			p = q + 2;
+			c = *p++;
+			if (matched_class)
+			  goto matched;
+			if (c == ']')
+			  break;
+			continue;
+		      }
+		  }
 
 		if (!(flags & FNM_NOESCAPE) && c == '\\')
 		  cstart = cend = *p++;

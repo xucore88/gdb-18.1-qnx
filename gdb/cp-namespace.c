@@ -45,6 +45,11 @@ static struct block_symbol
 			     const domain_search_flags domain,
 			     int basic_lookup, int is_in_anonymous);
 
+static struct block_symbol
+  cp_lookup_symbol_via_all_imports (const char *scope, const char *name,
+				    const struct block *block,
+				    const domain_search_flags domain);
+
 /* Check to see if SYMBOL refers to an object contained within an
    anonymous namespace; if so, add an appropriate using directive.  */
 
@@ -294,8 +299,25 @@ cp_search_static_and_baseclasses (const char *name,
   /* Look for a symbol named NESTED in this class/namespace.
      The caller is assumed to have already have done a basic lookup of NAME.
      So we pass zero for BASIC_LOOKUP to cp_lookup_nested_symbol_1 here.  */
-  return cp_lookup_nested_symbol_1 (scope_type, nested, name,
-				    block, domain, 0, is_in_anonymous);
+  struct block_symbol result
+    = cp_lookup_nested_symbol_1 (scope_type, nested, name,
+				 block, domain, 0, is_in_anonymous);
+
+  /* If SCOPE is a namespace, names from inline namespaces (which are
+     modeled as using directives on the containing scope) are also
+     visible here.  This fallback also handles lookups when no frame or
+     lexical block is selected, using the block where the namespace
+     symbol was found.  */
+  if (result.symbol == nullptr
+      && check_typedef (scope_type)->code () == TYPE_CODE_NAMESPACE)
+    {
+      const struct block *search_block
+	= block != nullptr ? block : scope_sym.block;
+      result = cp_lookup_symbol_via_all_imports (scope.c_str (), nested,
+						 search_block, domain);
+    }
+
+  return result;
 }
 
 /* Look up NAME in the C++ namespace NAMESPACE.  Other arguments are
@@ -683,7 +705,21 @@ cp_lookup_symbol_namespace (const char *scope,
 
   /* Search for name in namespaces imported to this and parent blocks.  */
   if (sym.symbol == NULL)
-    sym = cp_lookup_symbol_via_all_imports (scope, name, block, domain);
+    {
+      const struct block *search_block = block;
+      if (search_block == nullptr && scope[0] != '\0')
+	{
+	  block_symbol scope_sym
+	    = lookup_global_symbol (scope, nullptr,
+				    SEARCH_TYPE_DOMAIN
+				    | SEARCH_FUNCTION_DOMAIN
+				    | SEARCH_MODULE_DOMAIN);
+	  search_block = scope_sym.block;
+	}
+      if (search_block != nullptr)
+	sym = cp_lookup_symbol_via_all_imports (scope, name, search_block,
+						domain);
+    }
 
   symbol_lookup_debug_printf ("cp_lookup_symbol_namespace (...) = %s",
 			      sym.symbol != NULL
@@ -978,6 +1014,29 @@ cp_lookup_nested_symbol (struct type *parent_type,
 	sym = cp_lookup_nested_symbol_1 (parent_type, nested_name,
 					 concatenated_name, block, domain,
 					 1, is_in_anonymous);
+
+	if (sym.symbol == nullptr
+	    && parent_type->code () == TYPE_CODE_NAMESPACE)
+	  {
+	    /* Names from inline namespaces are visible in the enclosing
+	       namespace.  They are represented by using directives on
+	       the containing scope.  If no block was provided (for
+	       example in a lookup before the inferior starts), find the
+	       block where the namespace symbol lives.  */
+	    const struct block *search_block = block;
+	    if (search_block == nullptr)
+	      {
+		block_symbol scope_sym
+		  = lookup_global_symbol (parent_name, nullptr,
+					  SEARCH_TYPE_DOMAIN
+					  | SEARCH_FUNCTION_DOMAIN
+					  | SEARCH_MODULE_DOMAIN);
+		search_block = scope_sym.block;
+	      }
+	    if (search_block != nullptr)
+	      sym = cp_lookup_symbol_via_all_imports (parent_name, nested_name,
+						       search_block, domain);
+	  }
 
 	symbol_lookup_debug_printf ("cp_lookup_nested_symbol (...) = %s",
 				    (sym.symbol != NULL

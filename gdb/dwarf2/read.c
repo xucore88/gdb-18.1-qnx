@@ -11827,15 +11827,28 @@ read_namespace (struct die_info *die, struct dwarf2_cu *cu)
       new_symbol (die, type, cu);
 
       namespace_name (die, &is_anonymous, cu);
-      if (is_anonymous)
+      bool is_inline = (cu->lang () == language_cplus
+			&& dwarf2_flag_true_p (die, DW_AT_export_symbols,
+						cu));
+      if (is_anonymous || is_inline)
 	{
 	  const char *previous_prefix = determine_prefix (die, cu);
 
+	  /* An inline namespace is transparent: names defined in it are
+	     visible as members of the enclosing namespace.  Model this
+	     like an anonymous namespace using directive, making the
+	     imported namespace searchable from its parent scope.  Store
+	     inline namespace directives globally so that lookups before
+	     a frame exists can find them too.  */
 	  std::vector<const char *> excludes;
-	  add_using_directive (using_directives (cu),
+	  struct using_direct **directives
+	    = is_inline
+	      ? cu->get_builder ()->get_global_using_directives ()
+	      : using_directives (cu);
+	  add_using_directive (directives,
 			       previous_prefix, type->name (), NULL,
 			       NULL, excludes,
-			       read_decl_line (die, cu),
+			       is_inline ? 0 : read_decl_line (die, cu),
 			       &objfile->objfile_obstack);
 	}
     }

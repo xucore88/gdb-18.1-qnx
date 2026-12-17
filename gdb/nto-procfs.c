@@ -22,6 +22,7 @@
 
 
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/debug.h>
 #include <sys/procfs.h>
@@ -34,6 +35,9 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <algorithm>
+#include <limits>
+#include <vector>
+#include <map>
 
 #include "gdbcore.h"
 #include "inferior.h"
@@ -45,12 +49,17 @@
 #include "regcache.h"
 #include "solib.h"
 #include "inf-child.h"
+#include "exec.h"
 #include "gdbsupport/filestuff.h"
 #include "gdbsupport/scoped_fd.h"
 #include "gdbsupport/xml-utils.h"
+#include "gdbsupport/event-pipe.h"
+#include "gdbsupport/event-loop.h"
+#include "inf-loop.h"
 #include "event-top.h"
 #include "extract-store-integer.h"
 #include "tracepoint.h"
+#include "infrun.h"
 
 #define NULL_PID		0
 #define _DEBUG_FLAG_TRACE	(_DEBUG_FLAG_TRACE_EXEC|_DEBUG_FLAG_TRACE_RD|\
@@ -61,6 +70,95 @@ int ctl_fd;
 static sighandler_t ofunc;
 
 static procfs_run run;
+
+/* Scheduler-locking state.  QNX has no procfs "resume one thread"
+   operation for continue, but DCMD_PROC_THREADCTL with
+   _NTO_TCTL_ONE_THREAD_HOLD/_NTO_TCTL_ONE_THREAD_CONT can freeze and
+   unfreeze individual threads.  */
+static std::vector<pthread_t> nto_held_threads;
+
+/* Active execution breakpoints, used to emulate a breakpoint hit when
+   execution is resumed directly at a breakpoint address (for example
+   during an inferior call or "jump").  The QNX kernel does not report
+   an execution breakpoint at the initial PC of a resume.  */
+static std::map<CORE_ADDR, int> nto_exec_breakpoints;
+static bool nto_pending_bp_stop = false;
+static ptid_t nto_pending_bp_ptid;
+
+/* True if the current stop request came from an explicit interrupt
+   (Ctrl-C) rather than from attach/initial setup.  */
+static bool nto_interrupt_requested = false;
+
+/* True if the next requested stop came from target_stop() (for example
+   an inferior-call timeout) and should be reported as a quiet stop.  */
+static bool nto_quiet_stop_requested = false;
+
+/* True once the current debug stop event has been reported to GDB.
+   Procfs STATUS keeps returning the last stop reason until the thread
+   is resumed, so async WNOHANG polling must not report it twice.  */
+static bool nto_stop_consumed = true;
+
+/* Signal explicitly passed to the inferior on the last resume.  QNX
+   procfs reports a process killed by a signal as a plain termination
+   with what == 0, so remember the requested signal to recover signal
+   termination status.  */
+static enum gdb_signal nto_last_passed_signal = GDB_SIGNAL_0;
+
+/* Event pipe used to wake GDB's event loop from the QNX debug event
+   signal handler when the target runs asynchronously.  */
+static event_pipe nto_event_pipe;
+
+static void
+nto_async_sigusr1_handler (int signo)
+{
+  int saved_errno = errno;
+
+  if (nto_event_pipe.is_open ())
+    nto_event_pipe.mark ();
+
+  errno = saved_errno;
+}
+
+static void
+nto_async_event_handler (int error, gdb_client_data client_data)
+{
+  inferior_event_handler (INF_REG_EVENT);
+}
+
+static int
+nto_threadctl_cmd (pthread_t tid, int cmd)
+{
+  procfs_threadctl tctl;
+
+  memset (&tctl, 0, sizeof (tctl));
+  tctl.tid = tid;
+  tctl.cmd = cmd;
+  return devctl (ctl_fd, DCMD_PROC_THREADCTL, &tctl, sizeof (tctl), NULL);
+}
+
+static void
+nto_release_held_threads (void)
+{
+  for (pthread_t tid : nto_held_threads)
+    nto_threadctl_cmd (tid, _NTO_TCTL_ONE_THREAD_CONT);
+  nto_held_threads.clear ();
+}
+
+static void
+nto_hold_other_threads (pthread_t exempt_tid)
+{
+  nto_release_held_threads ();
+
+  auto &tl = current_inferior ()->thread_list;
+  for (thread_info &ti : tl)
+    {
+      pthread_t tid = ti.ptid.tid ();
+      if (tid == 0 || tid == exempt_tid || ti.state () == THREAD_EXITED)
+	continue;
+      if (nto_threadctl_cmd (tid, _NTO_TCTL_ONE_THREAD_HOLD) == EOK)
+	nto_held_threads.push_back (tid);
+    }
+}
 
 /* Create the "native" and "procfs" targets.  */
 
@@ -101,6 +199,8 @@ struct nto_procfs_target : public inf_child_target
 
   int remove_hw_breakpoint (struct gdbarch *, struct bp_target_info *) override;
 
+  int region_ok_for_hw_watchpoint (CORE_ADDR, int) override;
+
   int insert_watchpoint (CORE_ADDR, int, enum target_hw_bp_type,
 			 struct expression *) override;
 
@@ -128,7 +228,11 @@ struct nto_procfs_target : public inf_child_target
 
   void interrupt () override;
 
+  void stop (ptid_t) override;
+
   const char *extra_thread_info (struct thread_info *) override;
+
+  const char *thread_name (struct thread_info *) override;
 
   const char *pid_to_exec_file (int pid) override;
 
@@ -136,14 +240,38 @@ struct nto_procfs_target : public inf_child_target
 
   std::vector<static_tracepoint_marker>
     static_tracepoint_markers_by_strid (const char *id) override;
+
+  const struct target_desc *read_description () override;
+
+  bool supports_disable_randomization () override
+  { return true; }
+
+  thread_control_capabilities get_thread_control_capabilities () override
+  { return tc_schedlock; }
+
+  /* do_attach stops the process synchronously with DCMD_PROC_STOP, so
+     there is no asynchronous initial stop to wait for after attach.  */
+  bool attach_no_wait () override
+  { return true; }
+
+  bool can_async_p () override
+  { return true; }
+
+  bool is_async_p () override
+  { return nto_event_pipe.is_open (); }
+
+  int async_wait_fd () override
+  { return nto_event_pipe.event_fd (); }
+
+  void async (bool enable) override;
 };
 
 /* For "target native".  */
 
 static const target_info nto_native_target_info = {
   "native",
-  N_("QNX Neutrino local process"),
-  N_("QNX Neutrino local process (started by the \"run\" command).")
+  N_("Native process (QNX Neutrino)"),
+  N_("Native process (QNX Neutrino local process, started by the \"run\" command).")
 };
 
 class nto_procfs_target_native final : public nto_procfs_target
@@ -157,7 +285,7 @@ class nto_procfs_target_native final : public nto_procfs_target
 static const target_info nto_procfs_target_info = {
   "procfs",
   N_("QNX Neutrino local or remote process"),
-  N_("QNX Neutrino process.  target procfs NODE")
+  N_("QNX Neutrino process.  target procfs NODE.")
 };
 
 struct nto_procfs_target_procfs final : public nto_procfs_target
@@ -331,6 +459,22 @@ update_thread_private_data_name (struct thread_info *new_thread,
       new_thread->priv.reset (pti);
     }
 
+  if (newname[0] == '\0')
+    {
+      /* QNX threads are unnamed unless the program explicitly sets a
+	 name.  Synthesize a default name from the executable like other
+	 native targets do, so the thread name interface always has a
+	 usable value.  */
+      const char *exec_file = current_program_space->exec_filename ();
+      if (exec_file != nullptr)
+	{
+	  const char *base = strrchr (exec_file, '/');
+	  newname = base != nullptr ? base + 1 : exec_file;
+	}
+      else
+	newname = "thread";
+    }
+
   pti->name = newname;
 }
 
@@ -403,7 +547,14 @@ nto_procfs_target::update_thread_list ()
       ptid = ptid_t (pid, 0, tid);
       new_thread = current_inferior ()->find_thread (ptid);
       if (!new_thread)
-	new_thread = add_thread (this, ptid);
+	{
+	  /* Do not report the initial main thread as a new-thread
+	     event; native targets add the initial thread silently.  */
+	  if (tid == 1)
+	    new_thread = add_thread_silent (this, ptid);
+	  else
+	    new_thread = add_thread (this, ptid);
+	}
       update_thread_private_data (new_thread, tid, status.state, 0);
       status.tid++;
     }
@@ -453,7 +604,11 @@ nto_read_proc_file (pid_t pid, const char *name)
 static bool
 nto_read_proc_memory (int fd, CORE_ADDR addr, void *buf, size_t len)
 {
-  if (::lseek (fd, (off_t) addr, SEEK_SET) != (off_t) addr)
+  if (addr > (CORE_ADDR) std::numeric_limits<off_t>::max ())
+    return false;
+
+  off_t off = (off_t) addr;
+  if (::lseek (fd, off, SEEK_SET) != off)
     return false;
 
   char *p = (char *) buf;
@@ -1404,7 +1559,7 @@ do_attach (ptid_t ptid)
 	    (nodestr != NULL) ? nodestr : "", "/proc", ptid.pid ());
   ctl_fd = ::open (path, O_RDWR);
   if (ctl_fd == -1)
-    error (_("Couldn't open proc file %s, error %d (%s)"), path, errno,
+    error (_("couldn't open /proc file %s, error %d (%s)"), path, errno,
 	   safe_strerror (errno));
   if (devctl (ctl_fd, DCMD_PROC_STOP, &status, sizeof (status), 0) != EOK)
     error (_("Couldn't stop process"));
@@ -1424,6 +1579,9 @@ do_attach (ptid_t ptid)
     warning (_("Unable to set process stop event: %d (%s)"),
 	     errno, safe_strerror (errno));
 
+  nto_interrupt_requested = false;
+  nto_quiet_stop_requested = false;
+  nto_stop_consumed = true;
   if (devctl (ctl_fd, DCMD_PROC_STATUS, &status, sizeof (status), 0) == EOK
       && status.flags & _DEBUG_FLAG_STOPPED)
     SignalKill (nto_node (), ptid.pid (), 0, SIGCONT, 0, 0);
@@ -1461,6 +1619,44 @@ nto_handle_sigint (int signo)
   target_interrupt ();
 }
 
+void
+nto_procfs_target::async (bool enable)
+{
+  if (enable)
+    {
+      if (!nto_event_pipe.is_open ()
+	  && !nto_event_pipe.open_pipe ())
+	internal_error (_("creating event pipe failed."));
+
+      signal (SIGUSR1, nto_async_sigusr1_handler);
+      sigset_t set;
+      sigemptyset (&set);
+      sigaddset (&set, SIGUSR1);
+      sigprocmask (SIG_UNBLOCK, &set, NULL);
+
+      add_file_handler (nto_event_pipe.event_fd (), nto_async_event_handler,
+			nullptr, "nto-procfs", false);
+
+      /* There may be events pending from before async mode was enabled.  */
+      nto_event_pipe.mark ();
+    }
+  else
+    {
+      if (!is_async_p ())
+	return;
+
+      delete_file_handler (nto_event_pipe.event_fd ());
+
+      sigset_t set;
+      sigemptyset (&set);
+      sigaddset (&set, SIGUSR1);
+      sigprocmask (SIG_BLOCK, &set, NULL);
+      signal (SIGUSR1, SIG_IGN);
+
+      nto_event_pipe.close_pipe ();
+    }
+}
+
 ptid_t
 nto_procfs_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,
 			 target_wait_flags options)
@@ -1472,6 +1668,9 @@ nto_procfs_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,
 
   ourstatus->set_spurious ();
 
+  if (is_async_p ())
+    nto_event_pipe.flush ();
+
   int inf_pid = current_inferior ()->pid;
   if (inf_pid == 0)
     {
@@ -1480,16 +1679,73 @@ nto_procfs_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,
       return null_ptid;
     }
 
+  if (nto_pending_bp_stop)
+    {
+      nto_pending_bp_stop = false;
+      nto_last_passed_signal = GDB_SIGNAL_0;
+      nto_stop_consumed = true;
+      ourstatus->set_stopped (GDB_SIGNAL_TRAP);
+      return nto_pending_bp_ptid;
+    }
+
   sigemptyset (&set);
   sigaddset (&set, SIGUSR1);
 
   devctl (ctl_fd, DCMD_PROC_STATUS, &status, sizeof (status), 0);
+
+  /* If the process has already exited before we read STATUS, the
+     kernel may still return the previous stopped-thread status.  Reap
+     with waitpid() so we notice termination reliably, especially when
+     the last threads exit in rapid succession.  */
+  int waitval = 0;
+  pid_t wpid = waitpid (inf_pid, &waitval, WNOHANG);
+  if (wpid == inf_pid)
+    {
+      if (exit_signo)
+	ourstatus->set_signalled (exit_signo);
+      else if (WIFSIGNALED (waitval))
+	ourstatus->set_signalled
+	  (gdb_signal_from_host (WTERMSIG (waitval)));
+      else
+	ourstatus->set_exited (WIFEXITED (waitval) ? WEXITSTATUS (waitval) : 0);
+      exit_signo = GDB_SIGNAL_0;
+      nto_stop_consumed = true;
+      int tid = status.tid != 0 ? status.tid : 1;
+      return ptid_t (inf_pid, 0, tid);
+    }
+
+  if ((options & TARGET_WNOHANG) != 0
+      && (nto_stop_consumed || !(status.flags & _DEBUG_FLAG_ISTOP)))
+    {
+      ourstatus->set_ignore ();
+      return minus_one_ptid;
+    }
+
   while (!(status.flags & _DEBUG_FLAG_ISTOP))
     {
       ofunc = signal (SIGINT, nto_handle_sigint);
-      sigwaitinfo (&set, &info);
+      if (is_async_p ())
+	{
+	  struct pollfd pfd = { nto_event_pipe.event_fd (), POLLIN, 0 };
+	  poll (&pfd, 1, 20);
+	  if (pfd.revents & POLLIN)
+	    nto_event_pipe.flush ();
+	}
+      else
+	{
+	  struct timespec ts = { 0, 20000000 };
+	  sigtimedwait (&set, &info, &ts);
+	}
       signal (SIGINT, ofunc);
-      devctl (ctl_fd, DCMD_PROC_STATUS, &status, sizeof (status), 0);
+      if (devctl (ctl_fd, DCMD_PROC_STATUS, &status,
+		  sizeof (status), 0) != EOK)
+	break;
+      if ((options & TARGET_WNOHANG) != 0
+	  && (nto_stop_consumed || !(status.flags & _DEBUG_FLAG_ISTOP)))
+	{
+	  ourstatus->set_ignore ();
+	  return minus_one_ptid;
+	}
     }
 
   nto_inferior_data (NULL)->stopped_flags = status.flags;
@@ -1524,26 +1780,43 @@ nto_procfs_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,
 
 	case _DEBUG_WHY_TERMINATED:
 	  {
-	    int waitval = 0;
-
-	    waitpid (inf_pid, &waitval, WNOHANG);
 	    if (exit_signo)
 	      {
 		/* Abnormal death.  */
 		ourstatus->set_signalled (exit_signo);
 	      }
+	    else if ((status.what == 0 || status.what == SIGCONT)
+		     && nto_last_passed_signal != GDB_SIGNAL_0)
+	      {
+		/* A fatal signal leaves what == 0, indistinguishable
+		   from exit(0), so use the signal that was requested on
+		   this resume.  */
+		ourstatus->set_signalled (nto_last_passed_signal);
+	      }
 	    else
 	      {
-		/* Normal death.  */
-		ourstatus->set_exited (WEXITSTATUS (waitval));
+		/* The QNX procfs status reports the process exit status
+		   in the "what" field.  Relying on waitpid here can
+		   yield 0 because the process is only reaped after the
+		   debugger connection is closed.  */
+		ourstatus->set_exited (status.what);
 	      }
 	    exit_signo = GDB_SIGNAL_0;
+	    nto_last_passed_signal = GDB_SIGNAL_0;
 	    break;
 	  }
 
 	case _DEBUG_WHY_REQUESTED:
-	  /* We are assuming a requested stop is due to a SIGINT.  */
-	  ourstatus->set_stopped (GDB_SIGNAL_INT);
+	  /* A user interrupt is reported as SIGINT; an explicit target_stop
+	     (such as an inferior call timeout) is quiet; other requested
+	     stops use SIGSTOP for GDB's quiet-stop handling.  */
+	  if (nto_quiet_stop_requested)
+	    ourstatus->set_stopped (GDB_SIGNAL_0);
+	  else
+	    ourstatus->set_stopped (nto_interrupt_requested
+				    ? GDB_SIGNAL_INT : GDB_SIGNAL_STOP);
+	  nto_interrupt_requested = false;
+	  nto_quiet_stop_requested = false;
 	  exit_signo = GDB_SIGNAL_0;
 	  break;
 	}
@@ -1560,6 +1833,9 @@ nto_procfs_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,
       }
     if (tid == 0)
       tid = 1;
+    nto_last_passed_signal = GDB_SIGNAL_0;
+    if (ourstatus->kind () != TARGET_WAITKIND_IGNORE)
+      nto_stop_consumed = true;
     return ptid_t (pid, 0, tid);
   }
 }
@@ -1599,7 +1875,14 @@ procfs_xfer_memory (gdb_byte *readbuf, const gdb_byte *writebuf,
 {
   int nbytes;
 
-  if (lseek (ctl_fd, (off_t) memaddr, SEEK_SET) != (off_t) memaddr)
+  /* Reject addresses that cannot be represented as a non-negative file
+     offset.  In particular, lseek returns -1 on failure, which must not
+     be confused with the address (off_t) -1.  */
+  if (memaddr > (ULONGEST) std::numeric_limits<off_t>::max ())
+    return TARGET_XFER_E_IO;
+
+  off_t off = (off_t) memaddr;
+  if (lseek (ctl_fd, off, SEEK_SET) != off)
     return TARGET_XFER_E_IO;
 
   if (writebuf != NULL)
@@ -1702,6 +1985,18 @@ nto_procfs_target::detach (inferior *inf, int from_tty)
 {
   target_announce_detach (from_tty);
 
+  nto_release_held_threads ();
+  nto_exec_breakpoints.clear ();
+  nto_pending_bp_stop = false;
+
+  /* Let the detached process continue when the procfs file is closed
+     instead of killing it (create_inferior sets KLC).  */
+  if (ctl_fd != -1)
+    {
+      uint32_t flag = _DEBUG_FLAG_KLC;
+      devctl (ctl_fd, DCMD_PROC_CLEAR_FLAG, &flag, sizeof (flag), 0);
+    }
+
   ::close (ctl_fd);
   ctl_fd = -1;
 
@@ -1709,6 +2004,37 @@ nto_procfs_target::detach (inferior *inf, int from_tty)
   detach_inferior (inf);
   init_thread_list ();
   this->maybe_unpush_target ();
+}
+
+/* QNX procfs only allows changing debug breakpoints while the process
+   is stopped.  When GDB inserts or removes a breakpoint while an async
+   inferior is running, temporarily stop the process around the devctl
+   call and then resume it, without reporting the temporary stop.  */
+
+struct nto_temp_stop_state
+{
+  bool stopped = false;
+  bool have_tid = false;
+  pid_t pid = 0;
+  pthread_t tid = 0;
+};
+
+static procfs_status
+nto_wait_for_stop_status (void)
+{
+  procfs_status status;
+
+  memset (&status, 0, sizeof (status));
+  for (int i = 0; i < 1000; i++)
+    {
+      if (devctl (ctl_fd, DCMD_PROC_STATUS, &status, sizeof (status), 0)
+	  != EOK)
+	break;
+      if (status.flags & _DEBUG_FLAG_ISTOP)
+	break;
+      usleep (1000);
+    }
+  return status;
 }
 
 static int
@@ -1719,8 +2045,46 @@ procfs_breakpoint (CORE_ADDR addr, int type, int size)
   brk.type = type;
   brk.addr = addr;
   brk.size = size;
-  errno = devctl (ctl_fd, DCMD_PROC_BREAK, &brk, sizeof (brk), 0);
-  if (errno != EOK)
+
+  int err = devctl (ctl_fd, DCMD_PROC_BREAK, &brk, sizeof (brk), 0);
+  if (err == EOK)
+    return 0;
+
+  procfs_status status;
+  memset (&status, 0, sizeof (status));
+  if (devctl (ctl_fd, DCMD_PROC_STATUS, &status, sizeof (status), 0) != EOK
+      || (status.flags & _DEBUG_FLAG_ISTOP))
+    return 1;
+
+  /* Target is running asynchronously.  Stop it, update breakpoints,
+     then resume with the same tracing configuration.  */
+  struct nto_temp_stop_state saved;
+  saved.pid = status.pid != 0 ? status.pid : current_inferior ()->pid;
+  saved.tid = status.tid;
+  saved.have_tid = status.tid != 0;
+
+  err = devctl (ctl_fd, DCMD_PROC_STOP, NULL, 0, 0);
+  if (err != EOK)
+    return 1;
+
+  status = nto_wait_for_stop_status ();
+  if (!(status.flags & _DEBUG_FLAG_ISTOP))
+    return 1;
+
+  procfs_run saved_run = run;
+  err = devctl (ctl_fd, DCMD_PROC_BREAK, &brk, sizeof (brk), 0);
+
+  if (saved.have_tid)
+    procfs_set_thread (ptid_t (saved.pid, 0, saved.tid));
+  else if (status.tid != 0)
+    procfs_set_thread (ptid_t (saved.pid, 0, status.tid));
+
+  run = saved_run;
+  run.flags &= ~(_DEBUG_RUN_CLRSIG | _DEBUG_RUN_CLRFLT | _DEBUG_RUN_STEP);
+  run.flags |= _DEBUG_RUN_FAULT | _DEBUG_RUN_TRACE | _DEBUG_RUN_ARM;
+  devctl (ctl_fd, DCMD_PROC_RUN, &run, sizeof (run), 0);
+
+  if (err != EOK)
     return 1;
   return 0;
 }
@@ -1730,7 +2094,10 @@ nto_procfs_target::insert_breakpoint (struct gdbarch *gdbarch,
 				      struct bp_target_info *bp_tgt)
 {
   bp_tgt->placed_address = bp_tgt->reqstd_address;
-  return procfs_breakpoint (bp_tgt->placed_address, _DEBUG_BREAK_EXEC, 0);
+  int ret = procfs_breakpoint (bp_tgt->placed_address, _DEBUG_BREAK_EXEC, 0);
+  if (ret == 0)
+    nto_exec_breakpoints[bp_tgt->placed_address]++;
+  return ret;
 }
 
 int
@@ -1738,7 +2105,14 @@ nto_procfs_target::remove_breakpoint (struct gdbarch *gdbarch,
 				      struct bp_target_info *bp_tgt,
 				      enum remove_bp_reason reason)
 {
-  return procfs_breakpoint (bp_tgt->placed_address, _DEBUG_BREAK_EXEC, -1);
+  int ret = procfs_breakpoint (bp_tgt->placed_address, _DEBUG_BREAK_EXEC, -1);
+  if (ret == 0)
+    {
+      auto it = nto_exec_breakpoints.find (bp_tgt->placed_address);
+      if (it != nto_exec_breakpoints.end () && --it->second == 0)
+	nto_exec_breakpoints.erase (it);
+    }
+  return ret;
 }
 
 int
@@ -1746,16 +2120,26 @@ nto_procfs_target::insert_hw_breakpoint (struct gdbarch *gdbarch,
 					 struct bp_target_info *bp_tgt)
 {
   bp_tgt->placed_address = bp_tgt->reqstd_address;
-  return procfs_breakpoint (bp_tgt->placed_address,
-			    _DEBUG_BREAK_EXEC | _DEBUG_BREAK_HW, 0);
+  int ret = procfs_breakpoint (bp_tgt->placed_address,
+			       _DEBUG_BREAK_EXEC | _DEBUG_BREAK_HW, 0);
+  if (ret == 0)
+    nto_exec_breakpoints[bp_tgt->placed_address]++;
+  return ret;
 }
 
 int
 nto_procfs_target::remove_hw_breakpoint (struct gdbarch *gdbarch,
 					 struct bp_target_info *bp_tgt)
 {
-  return procfs_breakpoint (bp_tgt->placed_address,
-			    _DEBUG_BREAK_EXEC | _DEBUG_BREAK_HW, -1);
+  int ret = procfs_breakpoint (bp_tgt->placed_address,
+			       _DEBUG_BREAK_EXEC | _DEBUG_BREAK_HW, -1);
+  if (ret == 0)
+    {
+      auto it = nto_exec_breakpoints.find (bp_tgt->placed_address);
+      if (it != nto_exec_breakpoints.end () && --it->second == 0)
+	nto_exec_breakpoints.erase (it);
+    }
+  return ret;
 }
 
 void
@@ -1768,18 +2152,87 @@ nto_procfs_target::resume (ptid_t ptid, int step, enum gdb_signal signo)
   if (inferior_ptid == null_ptid)
     return;
 
+  nto_stop_consumed = false;
+
   {
+    bool solo = (ptid != minus_one_ptid && ptid != null_ptid
+		 && ptid.tid () != 0);
     ptid_t rptid = ptid;
-    if (rptid == minus_one_ptid || rptid == null_ptid)
-      rptid = inferior_ptid;
-    if (rptid == null_ptid)
+
+    if (step)
       {
-	auto &tl = current_inferior ()->thread_list;
-	if (!tl.empty ())
-	  rptid = tl.front ().ptid;
+	/* _DEBUG_RUN_STEP operates on the selected thread, so make sure
+	   that thread is the current QNX debug thread.  Other threads
+	   remain stopped by the debugger.  */
+	if (!solo)
+	  rptid = inferior_ptid;
+	nto_release_held_threads ();
       }
+    else if (solo)
+      {
+	/* Solo continue (scheduler-locking, or an inferior call during a
+	   breakpoint condition): freeze every other thread.  */
+	nto_hold_other_threads (rptid.tid ());
+      }
+    else
+      {
+	/* Resuming all threads.  Make sure the current QNX debug thread
+	   is not one which might exit immediately; prefer the main
+	   thread (tid 1) if it is still present.  */
+	nto_release_held_threads ();
+	rptid = null_ptid;
+	auto &tl = current_inferior ()->thread_list;
+	for (thread_info &ti : tl)
+	  if (ti.ptid.tid () == 1)
+	    {
+	      rptid = ti.ptid;
+	      break;
+	    }
+	if (rptid == null_ptid && !tl.empty ())
+	  rptid = tl.front ().ptid;
+	if (rptid == null_ptid)
+	  rptid = inferior_ptid;
+      }
+
+    if (rptid == null_ptid || rptid == minus_one_ptid)
+      rptid = inferior_ptid;
     procfs_set_thread (rptid);
+
+    if (!step && !nto_exec_breakpoints.empty ())
+      {
+	union
+	{
+	  procfs_greg greg;
+	  char pad[sizeof (procfs_greg)];
+	} reg;
+	int regsize = 0;
+
+	memset (&reg, 0, sizeof (reg));
+	if (devctl (ctl_fd, DCMD_PROC_GETGREG, &reg, sizeof (reg),
+		    &regsize) == EOK)
+	  {
+	    /* AArch64 general register set layout: gpr[32], then ELR.  */
+	    CORE_ADDR pc;
+	    memcpy (&pc, (char *) &reg + 32 * 8, sizeof (pc));
+	    if (nto_exec_breakpoints.count (pc) != 0)
+	      {
+		nto_release_held_threads ();
+		nto_pending_bp_stop = true;
+		nto_pending_bp_ptid = rptid;
+		return;
+	      }
+	  }
+      }
   }
+
+  /* QNX does not report which signal terminated a process.  Remember a
+     passed signal so wait() can report signal termination.  SIGINT is
+     commonly delivered to programs that catch it and later exit
+     normally, so do not use it to infer termination status.  */
+  if (signo == GDB_SIGNAL_INT)
+    nto_last_passed_signal = GDB_SIGNAL_0;
+  else
+    nto_last_passed_signal = signo;
 
   run.flags = _DEBUG_RUN_FAULT | _DEBUG_RUN_TRACE;
   if (step)
@@ -1804,17 +2257,25 @@ nto_procfs_target::resume (ptid_t ptid, int step, enum gdb_signal signo)
   if (signal_to_pass)
     {
       devctl (ctl_fd, DCMD_PROC_STATUS, &status, sizeof (status), 0);
-      signal_to_pass = gdb_signal_to_host (signo);
-      if (status.why & (_DEBUG_WHY_SIGNALLED | _DEBUG_WHY_FAULTED))
+      if ((status.why & (_DEBUG_WHY_SIGNALLED | _DEBUG_WHY_FAULTED))
+	  && signal_to_pass == status.info.si_signo)
 	{
-	  if (signal_to_pass != status.info.si_signo)
-	    {
-	      SignalKill (nto_node (), inferior_ptid.pid (), 0,
-			  signal_to_pass, 0, 0);
-	      run.flags |= _DEBUG_RUN_CLRFLT | _DEBUG_RUN_CLRSIG;
-	    }
-	  else		/* Let it kill the program without telling us.  */
-	    sigdelset (&run.trace, signal_to_pass);
+	  /* The kernel already has this signal pending for the thread.
+	     Do not send another copy: just let it be delivered without
+	     reporting a fresh stop.  Sending a duplicate signal changes
+	     the delivery point and can miss breakpoints on return from
+	     the handler.  */
+	  sigdelset (&run.trace, signal_to_pass);
+	}
+      else
+	{
+	  /* Replace a different pending stop signal/fault, or deliver
+	     an explicitly requested signal.  */
+	  pthread_t tid = inferior_ptid.tid ();
+	  SignalKill (nto_node (), inferior_ptid.pid (),
+		      tid != 0 ? tid : 0, signal_to_pass, 0, 0);
+	  run.flags |= _DEBUG_RUN_CLRFLT | _DEBUG_RUN_CLRSIG;
+	  sigdelset (&run.trace, signal_to_pass);
 	}
     }
   else
@@ -1833,9 +2294,14 @@ nto_procfs_target::mourn_inferior ()
 {
   if (inferior_ptid != null_ptid)
     {
+      nto_release_held_threads ();
       SignalKill (nto_node (), inferior_ptid.pid (), 0, SIGKILL, 0, 0);
       ::close (ctl_fd);
+      ctl_fd = -1;
     }
+  nto_held_threads.clear ();
+  nto_exec_breakpoints.clear ();
+  nto_pending_bp_stop = false;
   switch_to_no_thread ();
   init_thread_list ();
   inf_child_target::mourn_inferior ();
@@ -1901,6 +2367,23 @@ breakup_args (char *scratch, char **argv)
   *argv = NULL;
 }
 
+/* Return true if this GDB process itself has address space layout
+   randomization enabled.  QNX spawn() inherits the parent's ASLR setting,
+   and SPAWN_ASLR_INVERT toggles it relative to the parent.  */
+
+static bool
+nto_self_has_aslr ()
+{
+  scoped_fd fd (::open ("/proc/self/as", O_RDONLY));
+  procfs_info info;
+
+  if (fd.get () < 0)
+    return true;
+  if (devctl (fd.get (), DCMD_PROC_INFO, &info, sizeof (info), 0) != EOK)
+    return true;
+  return (info.flags & _NTO_PF_ASLR) != 0;
+}
+
 void
 nto_procfs_target::create_inferior (const char *exec_file,
 				    const std::string &allargs,
@@ -1912,7 +2395,7 @@ nto_procfs_target::create_inferior (const char *exec_file,
   char **argv, *args;
   const char *in = "", *out = "", *err = "";
   int fd, fds[3];
-  sigset_t set;
+  sigset_t set, oldmask;
   struct inferior *inf;
 
   argv = (char **) xcalloc (allargs.size () / 2 + 3, sizeof (*argv));
@@ -1921,7 +2404,7 @@ nto_procfs_target::create_inferior (const char *exec_file,
     if (prog == NULL)
       prog = current_program_space->exec_filename ();
     if (prog == NULL)
-      error (_("No executable file specified."));
+      no_executable_specified_error ();
     argv[0] = xstrdup (prog);
   }
 
@@ -1977,16 +2460,18 @@ nto_procfs_target::create_inferior (const char *exec_file,
 
   sigemptyset (&set);
   sigaddset (&set, SIGUSR1);
-  sigprocmask (SIG_UNBLOCK, &set, NULL);
+  sigprocmask (SIG_UNBLOCK, &set, &oldmask);
 
   memset (&inherit, 0, sizeof (inherit));
 
   inherit.flags |= SPAWN_SETGROUP | SPAWN_HOLD;
+  if (disable_randomization && nto_self_has_aslr ())
+    inherit.flags |= SPAWN_ASLR_INVERT;
   inherit.pgroup = SPAWN_NEWPGROUP;
   pid = spawnp (argv[0], 3, fds, &inherit, argv, env);
   xfree (args);
 
-  sigprocmask (SIG_BLOCK, &set, NULL);
+  sigprocmask (SIG_SETMASK, &oldmask, NULL);
 
   if (pid == -1)
     error (_("Error spawning %s: %d (%s)"), argv[0], errno,
@@ -2028,7 +2513,19 @@ nto_procfs_target::create_inferior (const char *exec_file,
 void
 nto_procfs_target::interrupt ()
 {
+  nto_interrupt_requested = true;
   devctl (ctl_fd, DCMD_PROC_STOP, NULL, 0, 0);
+  if (is_async_p ())
+    nto_event_pipe.mark ();
+}
+
+void
+nto_procfs_target::stop (ptid_t ptid)
+{
+  nto_quiet_stop_requested = true;
+  devctl (ctl_fd, DCMD_PROC_STOP, NULL, 0, 0);
+  if (is_async_p ())
+    nto_event_pipe.mark ();
 }
 
 void
@@ -2158,6 +2655,17 @@ nto_procfs_target::extra_thread_info (struct thread_info *ti)
   return nto_extra_thread_info (ti);
 }
 
+const char *
+nto_procfs_target::thread_name (struct thread_info *ti)
+{
+  if (ti == nullptr || ti->priv == nullptr)
+    return nullptr;
+  nto_thread_info *pti = get_nto_thread_info (ti);
+  if (pti->name.empty ())
+    return nullptr;
+  return pti->name.c_str ();
+}
+
 std::string
 nto_procfs_target::pid_to_str (ptid_t ptid)
 {
@@ -2167,6 +2675,16 @@ nto_procfs_target::pid_to_str (ptid_t ptid)
   if (tid > 1)
     return string_printf ("process %d (tid %d)", pid, tid);
   return string_printf ("process %d", pid);
+}
+
+/* Implement the "read_description" target_ops method.  */
+
+const struct target_desc *
+nto_procfs_target::read_description ()
+{
+  if (nto_read_description != nullptr)
+    return nto_read_description ();
+  return this->beneath ()->read_description ();
 }
 
 /* to_can_run implementation for "target procfs".  Note this really
@@ -2230,38 +2748,75 @@ INIT_GDB_FILE (procfs)
   nto_cpuinfo_flags = SYSPAGE_ENTRY (cpuinfo)->flags;
   nto_cpuinfo_valid = 1;
 
-  add_info ("pidlist", procfs_pidlist, _("pidlist"));
-  add_info ("meminfo", procfs_meminfo, _("memory information"));
+  add_info ("pidlist", procfs_pidlist, _("List processes and threads."));
+  add_info ("meminfo", procfs_meminfo, _("Display memory information."));
 
 }
 
 
+/* QNX procfs accepts at most 8 bytes per watchpoint, but GDB may ask us
+   to watch larger regions.  Split those into consecutive pieces.  */
 static int
-procfs_hw_watchpoint (CORE_ADDR addr, int len, enum target_hw_bp_type type)
+procfs_hw_watchpoint (CORE_ADDR addr, int len, enum target_hw_bp_type type,
+		      bool insert)
 {
-  procfs_break brk;
+  uint16_t brk_type;
+
+  if (len <= 0)
+    return -1;
 
   switch (type)
     {
     case hw_read:
-      brk.type = _DEBUG_BREAK_RD;
+      /* Fall back to memory-modify detection if hardware read
+	 watchpoints are not supported by this kernel/CPU.  */
+      brk_type = _DEBUG_BREAK_RDM;
       break;
     case hw_access:
-      brk.type = _DEBUG_BREAK_RW;
+      brk_type = _DEBUG_BREAK_RWM;
       break;
     default:			/* Modify.  */
-/* FIXME: brk.type = _DEBUG_BREAK_RWM gives EINVAL for some reason.  */
-      brk.type = _DEBUG_BREAK_RW;
+      brk_type = _DEBUG_BREAK_WRM;
+      break;
     }
-  brk.type |= _DEBUG_BREAK_HW;	/* Always ask for HW.  */
-  brk.addr = addr;
-  brk.size = len;
 
-  errno = devctl (ctl_fd, DCMD_PROC_BREAK, &brk, sizeof (brk), 0);
-  if (errno != EOK)
+  CORE_ADDR cur = addr;
+  int remaining = len;
+  while (remaining > 0)
     {
-      perror (_("Failed to set hardware watchpoint"));
-      return -1;
+      int chunk = remaining > 8 ? 8 : remaining;
+      procfs_break brk;
+
+      memset (&brk, 0, sizeof (brk));
+      brk.type = brk_type;
+      brk.addr = cur;
+      brk.size = insert ? chunk : -1;
+
+      errno = devctl (ctl_fd, DCMD_PROC_BREAK, &brk, sizeof (brk), 0);
+      if (errno != EOK)
+	{
+	  if (insert)
+	    perror (_("Failed to set hardware watchpoint"));
+	  /* Undo any pieces already inserted.  */
+	  if (insert)
+	    {
+	      CORE_ADDR ucur = addr;
+	      while (ucur < cur)
+		{
+		  int undo_len = (cur - ucur) > 8 ? 8 : (int) (cur - ucur);
+		  procfs_break undo;
+		  memset (&undo, 0, sizeof (undo));
+		  undo.type = brk_type;
+		  undo.addr = ucur;
+		  undo.size = -1;
+		  devctl (ctl_fd, DCMD_PROC_BREAK, &undo, sizeof (undo), 0);
+		  ucur += undo_len;
+		}
+	    }
+	  return -1;
+	}
+      cur += chunk;
+      remaining -= chunk;
     }
   return 0;
 }
@@ -2274,11 +2829,22 @@ nto_procfs_target::can_use_hw_breakpoint (enum bptype type,
 }
 
 int
+nto_procfs_target::region_ok_for_hw_watchpoint (CORE_ADDR addr, int len)
+{
+  /* QNX procfs rejects watchpoints on address 0 and a single watchpoint
+     covers at most 8 bytes.  We split larger regions in
+     procfs_hw_watchpoint().  */
+  if (addr == 0 || len <= 0 || len > 32)
+    return 0;
+  return 1;
+}
+
+int
 nto_procfs_target::remove_watchpoint (CORE_ADDR addr, int len,
 					 enum target_hw_bp_type type,
 					 struct expression *cond)
 {
-  return procfs_hw_watchpoint (addr, -1, type);
+  return procfs_hw_watchpoint (addr, len, type, false);
 }
 
 int
@@ -2286,7 +2852,7 @@ nto_procfs_target::insert_watchpoint (CORE_ADDR addr, int len,
 					 enum target_hw_bp_type type,
 					 struct expression *cond)
 {
-  return procfs_hw_watchpoint (addr, len, type);
+  return procfs_hw_watchpoint (addr, len, type, true);
 }
 
 bool

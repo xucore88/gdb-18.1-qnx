@@ -149,8 +149,12 @@ inspect_type (struct demangle_parse_info *info,
 
   try
     {
-      sym = lookup_symbol (name, 0, (SEARCH_TYPE_DOMAIN
-				     | SEARCH_STRUCT_DOMAIN), 0).symbol;
+      /* This canonicalization is for C++ names, so resolve the type as
+	 C++ even if the current language is C.  */
+      sym = lookup_symbol_in_language (name, nullptr,
+				       SEARCH_TYPE_DOMAIN
+				       | SEARCH_STRUCT_DOMAIN,
+				       language_cplus, nullptr).symbol;
     }
   catch (const gdb_exception &except)
     {

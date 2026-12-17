@@ -1153,6 +1153,21 @@ call_function_by_hand_dummy (struct value *function,
      is released once the regcache has been pushed).  */
   infcall_suspend_state_up caller_state (save_infcall_suspend_state ());
 
+  /* Number of dummy frames already active for this thread.  A nested
+     inferior call made while preparing the arguments may stop at a
+     breakpoint and leave its dummy frame behind; in that case the
+     inferior state must not be restored to our pre-call state, as that
+     would clobber the nested stop.  */
+  int dummy_frames_at_entry = dummy_frame_count (call_thread.get ());
+  auto discard_state_if_nested_stopped = [&] ()
+  {
+    if (dummy_frame_count (call_thread.get ()) > dummy_frames_at_entry)
+      {
+	discard_infcall_suspend_state (caller_state.release ());
+	discard_infcall_control_state (inf_status.release ());
+      }
+  };
+
   /* Ensure that the initial SP is correctly aligned.  */
   {
     CORE_ADDR old_sp = get_frame_sp (frame);
@@ -1363,8 +1378,16 @@ call_function_by_hand_dummy (struct value *function,
 	param_type = NULL;
 
       value *original_arg = args[i];
-      args[i] = value_arg_coerce (gdbarch, args[i],
-				  param_type, prototyped);
+      try
+	{
+	  args[i] = value_arg_coerce (gdbarch, args[i],
+				      param_type, prototyped);
+	}
+      catch (const gdb_exception &)
+	{
+	  discard_state_if_nested_stopped ();
+	  throw;
+	}
 
       if (param_type == NULL)
 	continue;
@@ -1410,8 +1433,16 @@ call_function_by_hand_dummy (struct value *function,
 		     "constructor for the type '%s' could not be found "
 		     "(maybe inlined?)"), param_type->name ());
 
-	  call_function_by_hand (copy_ctor, default_return_type,
-				 gdb::make_array_view (cctor_args, 2));
+	  try
+	    {
+	      call_function_by_hand (copy_ctor, default_return_type,
+				     gdb::make_array_view (cctor_args, 2));
+	    }
+	  catch (const gdb_exception &)
+	    {
+	      discard_state_if_nested_stopped ();
+	      throw;
+	    }
 	}
 
       /* If the argument has a destructor, remember it so that we

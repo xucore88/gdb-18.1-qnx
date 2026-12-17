@@ -116,17 +116,35 @@ find_function_in_inferior (const char *name, struct objfile **objf_p)
 
   try
     {
-      block_symbol sym = lookup_symbol (name, nullptr, SEARCH_FUNCTION_DOMAIN,
-					nullptr);
+      /* This is an internal call to a runtime support function such
+	 as malloc; use external/global symbols so that file-local
+	 symbols from unrelated objects (for example the dynamic
+	 linker's internal malloc) do not shadow the program's
+	 definition or IFUNC symbol.  */
+      block_symbol sym = lookup_global_symbol (name, nullptr,
+					       SEARCH_FUNCTION_DOMAIN);
 
       if (sym.symbol != nullptr)
 	{
 	  msymbol = find_gnu_ifunc (sym.symbol);
 	  if (msymbol.minsym == nullptr)
 	    {
-	      if (objf_p != nullptr)
-		*objf_p = sym.symbol->objfile ();
-	      return value_of_variable (sym.symbol, sym.block);
+	      /* A full symbol from one object (e.g. a library with debug
+		 info) may shadow a global IFUNC definition in another
+		 objectfile, which has no debug info.  Prefer the IFUNC
+		 minimal symbol when one is visible.  */
+	      bound_minimal_symbol ifunc
+		= lookup_minimal_symbol (current_program_space, name);
+	      if (ifunc.minsym != nullptr
+		  && (ifunc.minsym->type () == mst_text_gnu_ifunc
+		      || ifunc.minsym->type () == mst_data_gnu_ifunc))
+		msymbol = ifunc;
+	      else
+		{
+		  if (objf_p != nullptr)
+		    *objf_p = sym.symbol->objfile ();
+		  return value_of_variable (sym.symbol, sym.block);
+		}
 	    }
 	}
     }

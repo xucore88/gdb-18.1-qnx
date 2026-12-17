@@ -224,9 +224,26 @@ nto_init_solib_absolute_prefix (void)
   if (nto_root[0] == '\0')
     {
       if (solib_search_path.empty ())
-	solib_search_path
-	  = "/proc/boot:/lib:/usr/lib:/lib/dll:/usr/photon/lib:"
+	{
+	  /* The QNX loader stores only basenames in link_map l_name.
+	     Search next to the main executable first (where the loader
+	     found its rpath libraries), then the standard QNX library
+	     directories.  */
+	  std::string path;
+	  const char *exe = current_program_space->exec_filename ();
+	  if (exe != nullptr)
+	    {
+	      const char *slash = strrchr (exe, '/');
+	      if (slash != nullptr)
+		{
+		  path.append (exe, slash - exe);
+		  path.push_back (':');
+		}
+	    }
+	  path += "/proc/boot:/lib:/usr/lib:/lib/dll:/usr/photon/lib:"
 	    "/usr/photon/dll:/lib/dll/pci";
+	  solib_search_path = path;
+	}
       return;
     }
   if (strcmp (gdbarch_bfd_arch_info (current_inferior ()->arch ())->arch_name, "i386") == 0)
@@ -394,7 +411,27 @@ public:
 
   bool in_dynsym_resolve_code (CORE_ADDR pc) const override
   {
-    return in_plt_section (pc);
+    if (in_plt_section (pc) || in_gnu_ifunc_stub (pc))
+      return true;
+
+    /* QNX lazy PLT resolution jumps into the dynamic linker's
+       __bind_func / __resolve_func helpers in ldqnx rather than using
+       a glibc-style _dl_runtime_resolve entry.  Treat the dynamic
+       linker's code like the SVR4 interpreter text so stepping skips
+       it.  */
+    struct obj_section *sec = find_pc_section (pc);
+    if (sec != nullptr && sec->objfile != nullptr
+	&& sec->objfile->obfd != nullptr)
+      {
+	const char *name = bfd_get_filename (sec->objfile->obfd.get ());
+	if (name != nullptr)
+	  {
+	    const char *base = lbasename (name);
+	    if (strncmp (base, "ldqnx", 5) == 0)
+	      return true;
+	  }
+      }
+    return false;
   }
 };
 

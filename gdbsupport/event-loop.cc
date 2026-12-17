@@ -270,6 +270,7 @@ add_file_handler (int fd, handler_func *proc, gdb_client_data client_data,
 		  std::string &&name, bool is_ui)
 {
 #ifdef HAVE_POLL
+#ifndef __QNXNTO__
   if (use_poll)
     {
       struct pollfd fds;
@@ -284,6 +285,7 @@ add_file_handler (int fd, handler_func *proc, gdb_client_data client_data,
       if (poll (&fds, 1, 0) == 1 && (fds.revents & POLLNVAL))
 	use_poll = false;
     }
+#endif
   if (use_poll)
     {
       create_file_handler (fd, POLLIN, proc, client_data, std::move (name),

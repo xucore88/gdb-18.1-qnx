@@ -693,6 +693,25 @@ build_address_symbolic (struct gdbarch *gdbarch,
 	    name_temp = msymbol.minsym->linkage_name ();
 	}
     }
+  /* QNX libc exports the allocator's static arena as the large BSS
+     symbol __main_arena.  Heap pointers returned by malloc therefore
+     fall inside this symbol and would be displayed as bogus
+     <__main_arena+offset> values.  Keep the symbol for its own address
+     but do not use it to symbolize unrelated heap addresses.  */
+  if (gdbarch_osabi (gdbarch) == GDB_OSABI_QNXNTO)
+    {
+      if (msymbol.minsym != NULL
+	  && msymbol.minsym->linkage_name () != NULL
+	  && strcmp (msymbol.minsym->linkage_name (), "__main_arena") == 0
+	  && msymbol.value_address () != addr)
+	msymbol.minsym = NULL;
+      if (symbol != NULL
+	  && symbol->linkage_name () != NULL
+	  && strcmp (symbol->linkage_name (), "__main_arena") == 0
+	  && symbol->value_block ()->entry_pc () != addr)
+	symbol = NULL;
+    }
+
   if (symbol == NULL && msymbol.minsym == NULL)
     return 1;
 

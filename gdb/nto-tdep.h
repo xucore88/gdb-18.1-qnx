@@ -30,6 +30,8 @@
 
 /* Target operations defined for Neutrino targets (<target>-nto-tdep.c).  */
 
+struct target_desc;
+
 struct nto_target_ops
 {
 /* The CPUINFO flags from the remote.  Currently used by
@@ -73,6 +75,10 @@ struct nto_target_ops
 /* Used by nto_elf_osabi_sniffer to determine if we're connected to an
    Neutrino target.  */
   enum gdb_osabi (*is_nto_target) (bfd *abfd);
+
+/* Return the target description for the current QNX target, or NULL if
+   unknown.  */
+  const struct target_desc *(*read_description) ();
 };
 
 extern struct nto_target_ops current_nto_target;
@@ -99,6 +105,8 @@ extern struct nto_target_ops current_nto_target;
 (current_nto_target.fetch_link_map_offsets)
 
 #define nto_is_nto_target (current_nto_target.is_nto_target)
+
+#define nto_read_description (current_nto_target.read_description)
 
 /* Keep this consistant with neutrino syspage.h.  */
 enum
